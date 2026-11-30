@@ -1,0 +1,17 @@
+OpenShell (Hamster fork)
+Copyright 2026 Hamster.
+
+This repository is Hamster's fork of OpenShell
+(https://github.com/ai-openshell/openshell, formerly NVIDIA/OpenShell).
+
+OpenShell was created by NVIDIA:
+Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+Licensed under the Apache License, Version 2.0 (see LICENSE-UPSTREAM).
+
+Hamster has modified files in this repository. The Git history records each
+change and its author. Upstream copyright and licence headers are kept in the
+files that carry them; files Hamster added are Copyright 2026 Hamster and are
+licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Third-party components used by OpenShell are listed with their licences in
+THIRD-PARTY-NOTICES.
