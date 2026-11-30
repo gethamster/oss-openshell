@@ -296,6 +296,13 @@ pub struct Config {
     /// ignores it.
     pub database_lock_max_connections: Option<u32>,
 
+    /// How long an on-disk `SQLite` connection waits for the database lock
+    /// before failing with "database is locked".
+    ///
+    /// `None` keeps the store's built-in default of 30 seconds. `PostgreSQL`
+    /// ignores it.
+    pub database_busy_timeout: Option<Duration>,
+
     /// Explicit compute driver configured for the gateway.
     /// `None` enables runtime auto-detection.
     pub compute_driver: Option<String>,
@@ -1028,6 +1035,7 @@ impl Config {
             database_url: String::new(),
             database_max_connections: None,
             database_lock_max_connections: None,
+            database_busy_timeout: None,
             compute_driver: None,
             compute_driver_endpoints: BTreeMap::new(),
             credential_drivers: Vec::new(),
@@ -1098,6 +1106,15 @@ impl Config {
         max_connections: Option<u32>,
     ) -> Self {
         self.database_lock_max_connections = max_connections;
+        self
+    }
+
+    /// Create a new configuration with a `SQLite` busy timeout.
+    ///
+    /// `None` keeps the store's built-in default.
+    #[must_use]
+    pub const fn with_database_busy_timeout(mut self, busy_timeout: Option<Duration>) -> Self {
+        self.database_busy_timeout = busy_timeout;
         self
     }
 

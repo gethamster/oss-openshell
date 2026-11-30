@@ -23,7 +23,8 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use tokio::sync::Mutex;
+use std::time::Duration;
+use tokio::sync::{Mutex, MutexGuard, OwnedMutexGuard};
 
 static SQLITE_MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations/sqlite");
 
@@ -46,6 +47,14 @@ use super::{DELETE_MANY_BATCH_SIZE, DRAFT_CHUNK_OBJECT_TYPE, POLICY_OBJECT_TYPE}
 /// `SQLite` pool.
 pub const DEFAULT_MAX_CONNECTIONS: u32 = 5;
 
+/// How long one `SQLite` connection waits for the database write lock before
+/// it gives up with `SQLITE_BUSY`, when the operator has not configured it.
+///
+/// Writers inside one gateway already queue on [`SqliteStore`]'s writer gate,
+/// so this only covers waits the gate cannot see: a WAL checkpoint, a slow
+/// `fsync` on network storage, or another process holding the file.
+pub const DEFAULT_BUSY_TIMEOUT: Duration = Duration::from_secs(30);
+
 #[derive(Debug, Clone)]
 pub struct SqliteStore {
     pub(super) pool: SqlitePool,
@@ -53,6 +62,9 @@ pub struct SqliteStore {
     /// [`SqliteStore::create_relaxed`]. On-disk stores open it with
     /// `synchronous=NORMAL`; in-memory stores share `pool`.
     relaxed_pool: SqlitePool,
+    /// The one queue every write in this process waits on before it touches
+    /// the database; see [`SqliteStore::writer`].
+    writer_gate: Arc<Mutex<()>>,
     #[cfg_attr(not(any(test, feature = "test-support")), allow(dead_code))]
     in_memory_keepalive: Option<Arc<Mutex<Option<SqliteConnection>>>>,
 }
@@ -229,7 +241,15 @@ impl SqliteStore {
     /// An in-memory database is always held by exactly one connection — the
     /// database lives in that connection, so a second one would see a
     /// different (empty) database. A configured ceiling is ignored there.
-    pub async fn connect(url: &str, max_connections: Option<u32>) -> PersistenceResult<Self> {
+    ///
+    /// `busy_timeout` is how long a connection waits for the database lock
+    /// before failing with `SQLITE_BUSY`; `None` keeps
+    /// [`DEFAULT_BUSY_TIMEOUT`].
+    pub async fn connect(
+        url: &str,
+        max_connections: Option<u32>,
+        busy_timeout: Option<Duration>,
+    ) -> PersistenceResult<Self> {
         let is_in_memory = url.contains(":memory:") || url.contains("mode=memory");
         let max_connections = if is_in_memory {
             if max_connections.is_some_and(|configured| configured != 1) {
@@ -245,11 +265,17 @@ impl SqliteStore {
         // ceiling grow on demand rather than pinning that many file handles
         // open for the life of the process.
         let min_connections = max_connections.min(DEFAULT_MAX_CONNECTIONS);
-        tracing::info!(max_connections, "sizing SQLite connection pool");
+        let busy_timeout = busy_timeout.unwrap_or(DEFAULT_BUSY_TIMEOUT);
+        tracing::info!(
+            max_connections,
+            busy_timeout_ms = u64::try_from(busy_timeout.as_millis()).unwrap_or(u64::MAX),
+            "sizing SQLite connection pool"
+        );
 
         let mut options = SqliteConnectOptions::from_str(url)
             .map_err(|e| map_db_error(&e))?
-            .create_if_missing(true);
+            .create_if_missing(true)
+            .busy_timeout(busy_timeout);
 
         if is_in_memory {
             if options.get_filename().as_os_str().is_empty()
@@ -313,8 +339,33 @@ impl SqliteStore {
         Ok(Self {
             pool,
             relaxed_pool,
+            writer_gate: Arc::new(Mutex::new(())),
             in_memory_keepalive,
         })
+    }
+
+    /// Wait for this process's turn to write.
+    ///
+    /// `SQLite` admits one writer at a time. Left to `SQLite`, every waiting
+    /// connection polls the lock in its busy handler, which is not fair: in a
+    /// burst a waiter can keep losing to newcomers until `busy_timeout`
+    /// expires and the write fails with "database is locked". Both pools'
+    /// writers instead queue here first, in arrival order (`tokio`'s mutex is
+    /// fair), so inside one process the lock is free whenever a writer reaches
+    /// `SQLite`.
+    ///
+    /// Every write method takes this guard for exactly the length of its own
+    /// statements or `BEGIN IMMEDIATE` transaction and never calls another
+    /// write method while holding it. Nothing outside the store can hold it,
+    /// so no network or driver call can ever run inside a write.
+    async fn writer(&self) -> MutexGuard<'_, ()> {
+        self.writer_gate.lock().await
+    }
+
+    /// The writer guard for a transaction that outlives one method call,
+    /// such as [`super::sandbox_image`]'s image transaction.
+    pub(super) async fn owned_writer(&self) -> OwnedMutexGuard<()> {
+        Arc::clone(&self.writer_gate).lock_owned().await
     }
 
     pub async fn migrate(&self) -> PersistenceResult<()> {
@@ -326,7 +377,12 @@ impl SqliteStore {
     }
 
     async fn migrate_legacy_time_payloads(&self) -> PersistenceResult<()> {
-        let mut transaction = self.pool.begin().await.map_err(|e| map_db_error(&e))?;
+        let _writer = self.writer().await;
+        let mut transaction = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|e| map_db_error(&e))?;
         let rows = sqlx::query("SELECT id, object_type, payload FROM objects ORDER BY id")
             .fetch_all(&mut *transaction)
             .await
@@ -386,6 +442,7 @@ impl SqliteStore {
         payload: &[u8],
         labels: Option<&str>,
     ) -> PersistenceResult<()> {
+        let _writer = self.writer().await;
         let now_ms = current_time_ms();
 
         sqlx::query(
@@ -426,6 +483,7 @@ ON CONFLICT ("object_type", "workspace", "name") WHERE "name" IS NOT NULL DO UPD
         payload: &[u8],
         labels: Option<&str>,
     ) -> PersistenceResult<WriteResult> {
+        let _writer = self.writer().await;
         insert_new_object(
             &self.relaxed_pool,
             object_type,
@@ -449,6 +507,7 @@ ON CONFLICT ("object_type", "workspace", "name") WHERE "name" IS NOT NULL DO UPD
         labels: Option<&str>,
         condition: WriteCondition,
     ) -> PersistenceResult<WriteResult> {
+        let _writer = self.writer().await;
         let now_ms = current_time_ms();
 
         match condition {
@@ -532,6 +591,7 @@ RETURNING "resource_version", "created_at_ms", "updated_at_ms"
         &self,
         writes: &[AtomicWrite],
     ) -> PersistenceResult<Vec<Option<WriteResult>>> {
+        let _writer = self.writer().await;
         let now_ms = current_time_ms();
         let mut results = vec![None; writes.len()];
         // Dropping the transaction on an early return rolls every write back.
@@ -632,6 +692,7 @@ WHERE "object_type" = ?1 AND "id" = ?2 AND "resource_version" = ?3
         id: &str,
         expected_resource_version: u64,
     ) -> PersistenceResult<bool> {
+        let _writer = self.writer().await;
         let result = sqlx::query(
             r#"
 DELETE FROM "objects"
@@ -670,6 +731,7 @@ WHERE "object_type" = ?1 AND "id" = ?2 AND "resource_version" = ?3
         payload: &[u8],
         labels: Option<&str>,
     ) -> PersistenceResult<()> {
+        let _writer = self.writer().await;
         let now_ms = current_time_ms();
 
         sqlx::query(
@@ -709,6 +771,7 @@ ON CONFLICT ("object_type", "workspace", "name") WHERE "name" IS NOT NULL DO UPD
         payload: &[u8],
         labels: Option<&str>,
     ) -> PersistenceResult<WriteResult> {
+        let _writer = self.writer().await;
         let now_ms = current_time_ms();
 
         sqlx::query(
@@ -748,6 +811,7 @@ VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?8, 1)
         max_count: u64,
         counted_label: Option<(&str, &str)>,
     ) -> PersistenceResult<Option<WriteResult>> {
+        let _writer = self.writer().await;
         let now_ms = current_time_ms();
         let mut tx = self
             .pool
@@ -849,6 +913,7 @@ WHERE "object_type" = ?1 AND "workspace" = ?2 AND "name" = ?3
     }
 
     pub async fn delete(&self, object_type: &str, id: &str) -> PersistenceResult<bool> {
+        let _writer = self.writer().await;
         let result = sqlx::query(
             r#"
 DELETE FROM "objects"
@@ -864,6 +929,7 @@ WHERE "object_type" = ?1 AND "id" = ?2
     }
 
     pub async fn delete_many(&self, object_type: &str, ids: &[String]) -> PersistenceResult<u64> {
+        let _writer = self.writer().await;
         let mut deleted = 0_u64;
         for ids in ids.chunks(DELETE_MANY_BATCH_SIZE) {
             let mut query = QueryBuilder::<Sqlite>::new("DELETE FROM objects WHERE object_type = ");
@@ -908,6 +974,7 @@ WHERE "object_type" = ?1 AND "workspace" = ?2
         object_type: &str,
         workspace: &str,
     ) -> PersistenceResult<u64> {
+        let _writer = self.writer().await;
         let result = sqlx::query(
             r#"
 DELETE FROM "objects"
@@ -923,6 +990,7 @@ WHERE "object_type" = ?1 AND "workspace" = ?2
     }
 
     pub async fn delete_by_scope(&self, object_type: &str, scope: &str) -> PersistenceResult<u64> {
+        let _writer = self.writer().await;
         let result = sqlx::query(
             r#"
 DELETE FROM "objects"
@@ -943,6 +1011,7 @@ WHERE "object_type" = ?1 AND "scope" = ?2
         workspace: &str,
         name: &str,
     ) -> PersistenceResult<bool> {
+        let _writer = self.writer().await;
         let result = sqlx::query(
             r#"
 DELETE FROM "objects"
@@ -1363,6 +1432,7 @@ WHERE o."object_type" = "#,
         payload: &[u8],
         hash: &str,
     ) -> PersistenceResult<()> {
+        let _writer = self.writer().await;
         let now_ms = current_time_ms();
         let record = PolicyRecord {
             id: id.to_string(),
@@ -1405,6 +1475,7 @@ VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?8)
         record: &PolicyRecord,
         workspace: &str,
     ) -> PersistenceResult<()> {
+        let _writer = self.writer().await;
         let wrapped_payload = policy_payload_from_record(record)?;
         sqlx::query(
             r#"
@@ -1434,6 +1505,7 @@ ON CONFLICT DO NOTHING
         &self,
         write: &AtomicPolicyRevisionWrite,
     ) -> PersistenceResult<Sandbox> {
+        let _writer = self.writer().await;
         let now_ms = current_time_ms();
         let record = policy_record_for_atomic_write(write, now_ms);
         let wrapped_payload = policy_payload_from_record(&record)?;
@@ -1658,6 +1730,7 @@ LIMIT ?4
         load_error: Option<&str>,
         loaded_at_ms: Option<i64>,
     ) -> PersistenceResult<bool> {
+        let _writer = self.writer().await;
         let Some(mut record) = self.get_policy_by_version(sandbox_id, version).await? else {
             return Ok(false);
         };
@@ -1692,6 +1765,7 @@ WHERE "object_type" = ?1 AND "scope" = ?2 AND "version" = ?3
         sandbox_id: &str,
         before_version: i64,
     ) -> PersistenceResult<u64> {
+        let _writer = self.writer().await;
         let now_ms = current_time_ms();
         let result = sqlx::query(
             r#"
@@ -1719,6 +1793,7 @@ WHERE "object_type" = ?1
         dedup_key: Option<&str>,
         workspace: &str,
     ) -> PersistenceResult<String> {
+        let _writer = self.writer().await;
         let payload = draft_chunk_payload_from_record(chunk)?;
         // RETURNING "id" gives us the row's effective id regardless of
         // whether INSERT inserted a fresh row or ON CONFLICT updated an
@@ -1814,6 +1889,7 @@ ORDER BY "created_at_ms" DESC
         decided_at_ms: Option<i64>,
         rejection_reason: Option<&str>,
     ) -> PersistenceResult<bool> {
+        let _writer = self.writer().await;
         let Some(mut record) = self.get_draft_chunk(id).await? else {
             return Ok(false);
         };
@@ -1850,6 +1926,7 @@ WHERE "object_type" = ?1 AND "id" = ?2
         decided_at_ms: i64,
         rejection_reason: &str,
     ) -> PersistenceResult<bool> {
+        let _writer = self.writer().await;
         let Some(mut record) = self.get_draft_chunk(id).await? else {
             return Ok(false);
         };
@@ -1887,6 +1964,7 @@ WHERE "object_type" = ?1 AND "id" = ?2 AND "status" = 'pending'
         id: &str,
         proposed_rule: &[u8],
     ) -> PersistenceResult<bool> {
+        let _writer = self.writer().await;
         let Some(mut record) = self.get_draft_chunk(id).await? else {
             return Ok(false);
         };
@@ -1920,6 +1998,7 @@ WHERE "object_type" = ?1 AND "id" = ?2 AND "status" = 'pending'
         &self,
         chunk: &DraftChunkRecord,
     ) -> PersistenceResult<bool> {
+        let _writer = self.writer().await;
         let payload = draft_chunk_payload_from_record(chunk)?;
         let result = sqlx::query(
             r#"
@@ -1943,6 +2022,7 @@ WHERE "object_type" = ?1 AND "id" = ?2 AND "status" IN ('pending', 'rejected')
         expected: &DraftChunkRecord,
         evaluated: &DraftChunkRecord,
     ) -> PersistenceResult<bool> {
+        let _writer = self.writer().await;
         let Some(row) = sqlx::query(
             r#"
 SELECT "id", "scope", "status", "hit_count", "payload", "created_at_ms", "updated_at_ms"
@@ -1991,6 +2071,7 @@ WHERE "object_type" = ?1 AND "id" = ?2 AND "status" IN ('pending', 'rejected')
         sandbox_id: &str,
         status: &str,
     ) -> PersistenceResult<u64> {
+        let _writer = self.writer().await;
         let result = sqlx::query(
             r#"
 DELETE FROM "objects"

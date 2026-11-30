@@ -265,6 +265,9 @@ database_max_connections = 10
 # Connection ceiling for the Postgres mutation lock pool. Omit to use 4.
 database_lock_max_connections = 4
 
+# Seconds an on-disk SQLite connection waits for the write lock. Omit to use 30.
+database_busy_timeout_seconds = 30
+
 # When omitted, the gateway auto-detects Kubernetes, then Podman, then Docker.
 # VM is never auto-detected and requires an explicit entry here.
 compute_driver        = "kubernetes"
@@ -632,6 +635,8 @@ On Postgres, the gateway holds its mutation advisory locks on a separate lock po
 On Postgres, each replica opens both pools, so plan for `(database_max_connections + database_lock_max_connections) × replicaCount` connections, 14 per replica with the defaults, and keep that total below the server's own `max_connections` (and below any connection-pooler limit in front of it). Rollouts run extra pods; refer to [Size PostgreSQL Connections](/kubernetes/high-availability#size-postgresql-connections). Raising either ceiling past what the server admits moves the failure from a slow acquire to a refused connection.
 
 On SQLite, writers are serialized regardless of pool size, so a larger ceiling buys read concurrency only. A gateway that needs more write throughput wants an external Postgres database (`server.externalDbSecret`), not a larger SQLite pool.
+
+On SQLite, the gateway queues its own writes in arrival order, so a burst of writes waits its turn instead of failing with `database is locked`. `[openshell.gateway] database_busy_timeout_seconds` sets how long a write then waits for the database lock when something outside that queue holds it, such as a WAL checkpoint or slow storage. It defaults to `30`, and values below `1` are rejected at startup. The equivalent flag and environment variable are `--db-busy-timeout-seconds` and `OPENSHELL_DB_BUSY_TIMEOUT_SECONDS`. A write that still finds the database busy fails with `UNAVAILABLE` and reason `DATABASE_BUSY` and did not run, so clients retry it. Postgres ignores the key.
 
 ## OCSF JSONL Output
 

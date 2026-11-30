@@ -161,6 +161,19 @@ struct RunArgs {
     )]
     db_lock_max_connections: Option<u32>,
 
+    /// Seconds an on-disk `SQLite` connection waits for the database lock
+    /// before a write fails with "database is locked".
+    ///
+    /// When unset, the gateway uses 30. Writes inside one gateway already
+    /// queue in order, so this only covers waits outside that queue, such as
+    /// a WAL checkpoint or slow storage. `PostgreSQL` ignores it.
+    #[arg(
+        long,
+        env = "OPENSHELL_DB_BUSY_TIMEOUT_SECONDS",
+        value_parser = clap::value_parser!(u64).range(1..)
+    )]
+    db_busy_timeout_seconds: Option<u64>,
+
     /// Compute driver configured for this gateway.
     ///
     /// Accepts one registered driver name. When unset, the gateway runs
@@ -583,7 +596,11 @@ fn prepare_server_config_with_drivers(
     config = config
         .with_database_url(db_url)
         .with_database_max_connections(args.db_max_connections)
-        .with_database_lock_max_connections(args.db_lock_max_connections);
+        .with_database_lock_max_connections(args.db_lock_max_connections)
+        .with_database_busy_timeout(
+            args.db_busy_timeout_seconds
+                .map(std::time::Duration::from_secs),
+        );
     if let Some(driver) = &args.compute_driver {
         config = config.with_compute_driver(driver);
     }
@@ -1502,6 +1519,12 @@ fn merge_file_into_args(args: &mut RunArgs, file: &GatewayFileSection, matches: 
         && arg_defaulted(matches, "db_lock_max_connections")
     {
         args.db_lock_max_connections = Some(max_connections);
+    }
+    if let Some(seconds) = file.database_busy_timeout_seconds
+        && args.db_busy_timeout_seconds.is_none()
+        && arg_defaulted(matches, "db_busy_timeout_seconds")
+    {
+        args.db_busy_timeout_seconds = Some(seconds);
     }
 }
 
@@ -3894,6 +3917,26 @@ database_max_connections = 64
                 merge_file_into_args(&mut args, &file.openshell.gateway, &matches);
 
                 assert_eq!(args.db_max_connections, Some(64));
+            });
+    }
+
+    #[test]
+    fn file_db_busy_timeout_reaches_the_gateway_config() {
+        Environment::new()
+            .remove("OPENSHELL_DB_BUSY_TIMEOUT_SECONDS")
+            .run(|| {
+                let (mut args, matches) =
+                    parse_with_args(&["openshell-gateway", "--db-url", "sqlite::memory:"]);
+                assert_eq!(args.db_busy_timeout_seconds, None);
+                let file = config_file_from_toml(
+                    r"
+[openshell.gateway]
+database_busy_timeout_seconds = 45
+",
+                );
+                merge_file_into_args(&mut args, &file.openshell.gateway, &matches);
+
+                assert_eq!(args.db_busy_timeout_seconds, Some(45));
             });
     }
 

@@ -83,8 +83,9 @@ use crate::ServerState;
 /// CAS conflicts (optimistic concurrency failures) are mapped to `ABORTED`
 /// to signal that the client should retry with fresh data. Mutation lock
 /// timeouts are mapped to `UNAVAILABLE` with a retry delay: the mutation lock
-/// was not acquired, so this request's guarded writes did not run. Other
-/// persistence errors are mapped to `INTERNAL`.
+/// was not acquired, so this request's guarded writes did not run. A busy
+/// `SQLite` database is mapped the same way: the busy statement did not run.
+/// Other persistence errors are mapped to `INTERNAL`.
 pub fn persistence_error_to_status(
     err: crate::persistence::PersistenceError,
     operation: &str,
@@ -105,6 +106,11 @@ pub fn persistence_error_to_status(
         PersistenceError::LockTimeout(_) => openshell_core::rpc_error::unavailable(
             "MUTATION_LOCK_TIMEOUT",
             format!("{operation} timed out waiting for a concurrent mutation; retry the request"),
+            std::time::Duration::from_secs(1),
+        ),
+        PersistenceError::Busy(_) => openshell_core::rpc_error::unavailable(
+            "DATABASE_BUSY",
+            format!("{operation} found the database busy; retry the request"),
             std::time::Duration::from_secs(1),
         ),
         other => Status::internal(format!("{operation} failed: {other}")),
