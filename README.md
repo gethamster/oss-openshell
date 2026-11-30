@@ -8,6 +8,11 @@
 
 <!-- markdownlint-enable MD033 MD041 -->
 
+> [!NOTE]
+> **This is Hamster's fork of [OpenShell](https://github.com/ai-openshell/openshell)**, the sandbox runtime for AI agents created by NVIDIA (upstream has moved from `NVIDIA/OpenShell` to `ai-openshell/openshell`). It runs the delivery sandboxes in Hamster OSS. Most people should use upstream.
+>
+> The fork adds OIDC federation and token refresh for the gateway, SPIFFE workload identities, provider credential refresh, usage accounting in the Kubernetes driver, Podman socket discovery, allocation tracking in the VM driver, a conformance test crate, extra end-to-end hardening tests, and a Dagger build and release. Some recent upstream work is not merged yet. The rest of this README is upstream's and still links to upstream's install script, docs and community; see [NOTICE](NOTICE) for credits and [SECURITY.md](SECURITY.md) to report a problem in this fork.
+
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue)](LICENSE)
 [![PyPI](https://img.shields.io/badge/PyPI-openshell-orange?logo=pypi)](https://pypi.org/project/openshell/)
 [![Security Policy](https://img.shields.io/badge/Security-Report%20a%20Vulnerability-red)](SECURITY.md)
