@@ -1,23 +1,17 @@
-## Summary
-<!-- 1-3 sentences: what this PR does and why -->
+## What this changes
 
-## Related Issue
-<!-- Link an existing issue when it provides useful context. -->
+<!-- One or two sentences: what changes for the people who use or run this. -->
 
-## Changes
-<!-- Bullet list of key changes -->
+## Why
 
-## Release Notes
-<!-- Optional: describe the user-facing change in a few short, easy-to-read sentences. Keep this section concise. Leave it empty when the summary is enough. -->
+<!-- The problem it solves. Link the issue if there is one: "Fixes #123". -->
 
-## Testing
-<!-- Report current verification performed for this implementation. Do not copy diagnostics from the original issue. -->
-- [ ] Checks appropriate to the affected code and behavior pass
-- [ ] Unit tests added/updated (if applicable)
-- [ ] E2E tests added/updated (if applicable)
+## How it was checked
+
+<!-- The commands you ran and what you saw. For a visible change, add a screenshot. -->
 
 ## Checklist
 
-- [ ] Follows [Conventional Commits](https://www.conventionalcommits.org/)
-- [ ] Commits are signed off (DCO)
-- [ ] Architecture docs updated (if applicable)
+- [ ] I ran the checks in [CONTRIBUTING.md](../blob/main/CONTRIBUTING.md) that apply to this change.
+- [ ] I updated documentation that this change makes out of date.
+- [ ] The change contains no secrets, credentials or personal data.

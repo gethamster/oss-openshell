@@ -1,95 +1,133 @@
-<!-- markdownlint-disable MD033 MD041 -->
+# OpenShell (Hamster fork)
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/brand/assets/openshell-banner-dark.png">
-  <source media="(prefers-color-scheme: light)" srcset="docs/brand/assets/openshell-banner-light.png">
-  <img alt="OpenShell" src="docs/brand/assets/openshell-banner-light.png" width="430">
-</picture>
-
-<!-- markdownlint-enable MD033 MD041 -->
+[![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue)](LICENSE)
+[![Upstream: ai-openshell/openshell](https://img.shields.io/badge/upstream-ai--openshell%2Fopenshell-lightgrey)](https://github.com/ai-openshell/openshell)
+[![Security Policy](https://img.shields.io/badge/Security-Report%20a%20Vulnerability-red)](SECURITY.md)
 
 > [!NOTE]
-> **This is Hamster's fork of [OpenShell](https://github.com/ai-openshell/openshell)**, the sandbox runtime for AI agents created by NVIDIA (upstream has moved from `NVIDIA/OpenShell` to `ai-openshell/openshell`). It runs the delivery sandboxes in Hamster OSS. Most people should use upstream.
->
-> The fork adds OIDC federation and token refresh for the gateway, SPIFFE workload identities, provider credential refresh, usage accounting in the Kubernetes driver, Podman socket discovery, allocation tracking in the VM driver, a conformance test crate, extra end-to-end hardening tests, and a Dagger build and release. Some recent upstream work is not merged yet. The rest of this README is upstream's and still links to upstream's install script, docs and community; see [NOTICE](NOTICE) for credits and [SECURITY.md](SECURITY.md) to report a problem in this fork.
+> **This is Hamster's fork of [OpenShell](https://github.com/ai-openshell/openshell)**,
+> the sandbox runtime for AI agents created by NVIDIA (upstream has moved from
+> `NVIDIA/OpenShell` to `ai-openshell/openshell`). It runs the delivery sandboxes in
+> [Hamster OSS][hamster-oss]. **Most people should use upstream.** Use this fork only
+> if you need one of the [changes listed below](#what-this-fork-changes).
 
-[![License](https://img.shields.io/badge/License-Apache_2.0-blue)](LICENSE)
-[![PyPI](https://img.shields.io/badge/PyPI-openshell-orange?logo=pypi)](https://pypi.org/project/openshell/)
-[![Security Policy](https://img.shields.io/badge/Security-Report%20a%20Vulnerability-red)](SECURITY.md)
-[![Documentation](https://img.shields.io/badge/docs-latest-brightgreen)](https://docs.nvidia.com/openshell/latest/index.html)
+OpenShell is the safe, private runtime for fleets of autonomous AI agents. Agents
+are most useful when they can read files, install packages, call APIs, and use
+credentials. OpenShell gives them that capability without giving them
+unrestricted access to your data, secrets, or network. You declare what each
+agent can touch in a policy, and OpenShell enforces it. *(Upstream's description.)*
 
-> [!IMPORTANT]
-> **New in OpenShell 0.1.x:** a stable release cadence, new isolation primitives, an expanded extension surface, and new APIs. [Read the 0.1.0 upgrade guide](https://docs.nvidia.com/openshell/latest/upgrade/0-1-0).
+## What this fork changes
 
-OpenShell is the safe, private runtime for fleets of autonomous AI agents. Agents are most useful when they can read files, install packages, call APIs, and use credentials. OpenShell gives them that capability without giving them unrestricted access to your data, secrets, or network. You declare what each agent can touch in a policy, and OpenShell enforces it.
+The fork adds, on top of upstream:
 
-## How It Works
+- **Gateway identity:** OIDC federation and token refresh for the gateway, and
+  SPIFFE workload identities.
+- **Credentials:** provider credential refresh.
+- **Drivers:** usage accounting in the Kubernetes driver, Podman socket discovery,
+  and allocation tracking in the VM driver.
+- **Policy:** a re-admission path for L7 policy updates.
+- **Testing:** a conformance test crate and extra end-to-end hardening tests
+  (bypass detection, credential gating, Landlock, core dumps, GraphQL and JSON-RPC
+  proxying, live policy updates).
+- **Build:** a Dagger build and release pipeline.
 
-OpenShell governs what agents can do in two ways: it instruments the kernel to enforce policy on every file access, system call, and network connection at runtime, and it uses formal verification to check what a policy change would allow before it is applied.
-
-- **Kernel-level enforcement.** Each agent runs in an isolated sandbox. Kernel controls confine which files it can access and which system calls it can make, and every network connection passes through a policy check before it leaves the sandbox. Agents never see real credentials; OpenShell adds them only to requests bound for approved endpoints.
-- **Formally verified policy changes.** Before a policy change is approved, OpenShell uses formal verification to flag risky new access it would grant, such as reaching a new host with credentials or calling a new API method, so those changes wait for human review.
-
-See [Architecture](https://docs.nvidia.com/openshell/latest/about/architecture) for how the gateway, supervisor, and sandbox fit together.
+Some recent upstream work is not merged yet. [FORK.md](FORK.md) has the details,
+how we keep in sync with upstream, and which changes we intend to send upstream.
 
 ## Quickstart
 
-You need Linux, macOS on Apple Silicon, or Windows with WSL 2 (experimental), plus Docker, Podman, or host virtualization. See the [Support Matrix](https://docs.nvidia.com/openshell/latest/about/support-matrix) for details.
+**For the standard OpenShell**, follow
+[upstream's quickstart](https://github.com/ai-openshell/openshell#quickstart).
 
-```shell
-curl -LsSf https://raw.githubusercontent.com/NVIDIA/OpenShell/main/install.sh | sh
-openshell sandbox create --name demo
+**For this fork**, download the command-line tool from our
+[releases][releases]. Each release has the CLI for macOS on Apple Silicon and
+Linux (x86_64 and arm64), the gateway, and a `SHA256SUMS` file:
+
+```sh
+VERSION=v0.1.6-system.6
+TARGET=aarch64-apple-darwin   # or x86_64-unknown-linux-musl, aarch64-unknown-linux-musl
+BASE=https://github.com/gethamster/oss-openshell/releases/download
+curl -fLO "$BASE/$VERSION/openshell-$TARGET.tar.gz"
+tar -xzf "openshell-$TARGET.tar.gz"
+./openshell --version
 ```
 
-The installer sets up the CLI and a local gateway. The default sandbox image is minimal Ubuntu with no agent installed. To run a real agent, follow [Run Your First Agent](https://docs.nvidia.com/openshell/latest/about/run-your-first-agent): it runs OpenCode against a free OpenRouter model and shows how to approve new access as the agent needs it.
+Or build it from source with Rust (stable):
 
-For native Windows support through Microsoft MXC, see the [Windows build and runtime guide](https://github.com/NVIDIA/OpenShell/blob/windows/WINDOWS.md) for setup and current limitations.
-
-## Explore Further
-
-- [Sandboxes](https://docs.nvidia.com/openshell/latest/how-it-works/sandboxes/overview): images, runtimes, GPUs, and lifecycle.
-- [Policies](https://docs.nvidia.com/openshell/latest/how-it-works/policies/overview): filesystem, network, and process rules, with the [advisor](https://docs.nvidia.com/openshell/latest/how-it-works/policies/advisor) and [prover](https://docs.nvidia.com/openshell/latest/how-it-works/policies/prover) for reviewing changes.
-- [Providers](https://docs.nvidia.com/openshell/latest/how-it-works/providers/overview): credentials that work only at approved endpoints, including [inference](https://docs.nvidia.com/openshell/latest/how-it-works/inference).
-- [Gateways](https://docs.nvidia.com/openshell/latest/how-it-works/gateways/overview): the control plane for sandboxes, policy, and access.
-- [Kubernetes](https://docs.nvidia.com/openshell/latest/kubernetes/setup): deploy the gateway with Helm. Your CNI must enforce `NetworkPolicy`.
-- [Extensibility](https://docs.nvidia.com/openshell/latest/extensibility/overview): middleware, interceptors, and compute drivers.
-- [Tutorials](https://docs.nvidia.com/openshell/latest/tutorials/first-network-policy): step-by-step policy and agent walkthroughs.
-- [Prerelease and development builds](https://docs.nvidia.com/openshell/latest/about/installation#prerelease-and-development-builds): try an upcoming release or the latest commit on `main`.
-
-## Agent Skills
-
-Install the public OpenShell skills for your coding agent:
-
-```shell
-npx skills add NVIDIA/OpenShell
+```sh
+cargo build --locked --release -p openshell-cli
+./target/release/openshell --help
 ```
 
-The skills teach your agent to drive the OpenShell CLI, write sandbox policies, and debug gateways and inference routing. They live in [`skills/`](skills/) and work without an OpenShell source checkout.
+From there, the CLI works as upstream's does: `openshell gateway`, `openshell
+sandbox create`, `openshell policy` and so on. Upstream's
+[documentation](https://github.com/ai-openshell/openshell#explore-further) applies,
+and this repository's copy is in [`docs/`](docs).
 
-## SDKs
+## How it works
 
-SDKs connect applications to an OpenShell gateway. They do not install the CLI. Use the same OpenShell release for the SDK and the gateway when possible.
+```mermaid
+flowchart TD
+    client["CLI, SDK or<br/>Hamster OSS sandbox access"] --> gateway["Gateway<br/>control plane: sandboxes, policy, providers"]
+    gateway --> driver["Compute driver<br/>Docker, Podman, Kubernetes, VM"]
+    driver --> sandbox
+    subgraph sandbox["Sandbox"]
+      supervisor["Supervisor<br/>filesystem, process and network policy"] --> agent["Agent process"]
+    end
+    supervisor -- "every connection" --> proxy["Policy proxy<br/>adds credentials only for approved endpoints"]
+```
 
-| Language | Install | Docs |
-|---|---|---|
-| Python | `uv add openshell` | [README](python/openshell/) |
-| TypeScript | `npm install @nvidia/openshell-sdk` (GitHub Packages) | [README](sdk/typescript/README.md) |
-| Go | `go get github.com/NVIDIA/OpenShell/sdk/go@latest` | [README](sdk/go/README.md) |
-| Rust | `cargo add openshell-sdk --git https://github.com/NVIDIA/OpenShell --tag <release-tag>` | [Installation and usage](docs/sdk/rust.mdx) |
+- The **gateway** is the control plane. It creates sandboxes through a compute
+  driver and holds policies and provider credentials.
+- In each sandbox, the **supervisor** confines which files the agent can reach and
+  which system calls it can make. Every network connection passes a policy check,
+  and real credentials are added only to requests bound for approved endpoints.
+- Policy changes are checked before they apply, so risky new access waits for a
+  person to review it.
 
-## Community
+In Hamster OSS, Studio's *sandbox access* service is the only client that talks to
+the gateway, and it asks Studio to authorize every operation. Hamster's
+[microVM driver][microvm] is an optional compute driver that runs each sandbox as
+its own microVM.
 
-- **Questions and discussion:** [GitHub Discussions](https://github.com/NVIDIA/OpenShell/discussions)
-- **Bug reports and feature requests:** [GitHub Issues](https://github.com/NVIDIA/OpenShell/issues), using the issue templates
-- **Security vulnerabilities:** follow [SECURITY.md](SECURITY.md). Do not open a GitHub issue.
-- **Roadmap:** [OpenShell Roadmap](https://github.com/orgs/NVIDIA/projects/233) and the [RFC board](https://github.com/orgs/NVIDIA/projects/233/views/6)
-- **Try it in the cloud:** [Brev Launchable](https://brev.nvidia.com/launchable/deploy/now?launchableID=env-3Ap3tL55zq4a8kew1AuW0FpSLsg)
+## How it fits with Hamster OSS
 
-OpenShell is built agent-first: it is developed with the same agent-driven workflows it enables. See [CONTRIBUTING.md](CONTRIBUTING.md) for development setup and the contribution workflow, and [AGENTS.md](AGENTS.md) for repository coding conventions.
+| Repository | What it is |
+| --- | --- |
+| [Hamster OSS][hamster-oss] | Studio, Chief, threads and the installer |
+| [Adam][adam] | The Rust agent framework Chief and delivery sandboxes are built on |
+| [OpenShell (Hamster fork)][repo] (this one) | Policy-enforced sandboxes for agents |
+| [OpenShell microVM driver][microvm] | Runs a sandbox as its own microVM, so agents can use Docker inside it |
+
+## Contributing
+
+Fixes and features that are not specific to Hamster belong
+[upstream](https://github.com/ai-openshell/openshell): please send them there
+first, and we will pick them up when we sync. Changes to this fork's own
+additions are welcome here. [CONTRIBUTING.md](CONTRIBUTING.md) explains the
+development setup and checks. Everyone taking part follows our
+[Code of Conduct](CODE_OF_CONDUCT.md).
+
+## Community and support
+
+- **Bugs in this fork's changes:** [GitHub Issues][issues] in this repository.
+- **Bugs and questions about OpenShell itself:** upstream's
+  [issues](https://github.com/ai-openshell/openshell/issues) and
+  [discussions](https://github.com/ai-openshell/openshell/discussions).
+- **Security problems:** report them privately, as [SECURITY.md](SECURITY.md)
+  explains. Do not open a public issue.
 
 ## Telemetry
 
-OpenShell collects anonymous telemetry, limited to operational categories and counts, to help improve the project. It does not collect sandbox names, hostnames, file paths, prompts, credentials, provider or model names, or user content. To disable it, set `OPENSHELL_TELEMETRY_ENABLED=false` on the gateway, or `server.telemetryEnabled=false` for Helm installs. You can also compile telemetry out entirely. See [Telemetry](https://docs.nvidia.com/openshell/latest/observability/telemetry) for details and the [community telemetry reports](telemetry/README.md) for published usage trends.
+This fork keeps upstream's anonymous telemetry, limited to operational categories
+and counts. It is **on by default**, and builds from this repository send it to
+upstream's collector at NVIDIA. It does not collect sandbox names, hostnames, file
+paths, prompts, credentials, provider or model names, or user content. To turn it
+off, set `OPENSHELL_TELEMETRY_ENABLED=false` on the gateway, or
+`server.telemetryEnabled=false` for Helm installs. To leave it out of the binary
+entirely, build `openshell-core` without its default `telemetry` feature.
+<!-- TODO(Max): decide whether this fork's builds and Hamster OSS should turn upstream telemetry off by default. -->
 
 ## Notice and Disclaimer
 
@@ -97,7 +135,16 @@ This software automatically retrieves, accesses or interacts with external mater
 
 ## License
 
-OpenShell, including Hamster-authored additions and modifications, is licensed
-under the [Apache License 2.0](LICENSE). The original NVIDIA license and
-copyright notice are preserved in [LICENSE-UPSTREAM](LICENSE-UPSTREAM).
-Other third-party materials retain their respective licenses and notices.
+OpenShell, including Hamster-authored additions and modifications, is open source
+under the [Apache License 2.0](LICENSE). The original NVIDIA license and copyright
+notice are preserved in [LICENSE-UPSTREAM](LICENSE-UPSTREAM), and [NOTICE](NOTICE)
+describes this fork's changes. Other third-party materials retain their
+respective licenses and notices; see [THIRD-PARTY-NOTICES](THIRD-PARTY-NOTICES).
+
+<!-- Repository addresses. When a repository is renamed, change it here. -->
+[repo]: https://github.com/gethamster/oss-openshell
+[releases]: https://github.com/gethamster/oss-openshell/releases
+[issues]: https://github.com/gethamster/oss-openshell/issues
+[hamster-oss]: https://github.com/gethamster/oss-system
+[adam]: https://github.com/gethamster/adam
+[microvm]: https://github.com/gethamster/oss-openshell-kata
