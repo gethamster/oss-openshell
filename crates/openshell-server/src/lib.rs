@@ -681,10 +681,11 @@ pub(crate) async fn run_server(
     );
 
     let store = Arc::new(
-        Store::connect_with_pool_sizes(
+        Store::connect_with_settings(
             database_url,
             config.database_max_connections,
             config.database_lock_max_connections,
+            config.database_busy_timeout,
         )
         .await?,
     );

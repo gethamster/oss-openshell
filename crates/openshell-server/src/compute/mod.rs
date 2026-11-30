@@ -8679,6 +8679,7 @@ pub fn new_test_runtime_with_driver(
 mod tests {
     mod error_recovery;
     mod orphaned_operations;
+    mod sqlite_contention;
     mod suspend_resume;
 
     use super::*;

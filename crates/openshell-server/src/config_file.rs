@@ -126,6 +126,14 @@ pub struct GatewayFileSection {
     #[serde(default)]
     pub database_lock_max_connections: Option<u32>,
 
+    /// Seconds an on-disk `SQLite` connection waits for the database lock
+    /// before a write fails with "database is locked". Omit to keep the
+    /// default of 30. Writes inside one gateway already queue in order, so
+    /// this only covers waits outside that queue, such as a WAL checkpoint or
+    /// slow storage. `PostgreSQL` ignores it.
+    #[serde(default)]
+    pub database_busy_timeout_seconds: Option<u64>,
+
     // ── Drivers ──────────────────────────────────────────────────────────
     /// Explicit compute driver selection. `None` enables auto-detection.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -909,6 +917,13 @@ fn parse_and_validate(path: &Path, contents: &str) -> Result<ConfigFile, ConfigF
     if file.openshell.gateway.database_max_connections == Some(0) {
         return Err(ConfigFileError::InvalidValue {
             field: "openshell.gateway.database_max_connections",
+            message: "must be greater than zero; omit the key to use the built-in default",
+        });
+    }
+    // A zero busy timeout fails every contended write at once.
+    if file.openshell.gateway.database_busy_timeout_seconds == Some(0) {
+        return Err(ConfigFileError::InvalidValue {
+            field: "openshell.gateway.database_busy_timeout_seconds",
             message: "must be greater than zero; omit the key to use the built-in default",
         });
     }
@@ -2057,6 +2072,26 @@ database_max_connections = 0
             err,
             ConfigFileError::InvalidValue {
                 field: "openshell.gateway.database_max_connections",
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn database_busy_timeout_seconds_parses_and_rejects_zero() {
+        let tmp = write_tmp("[openshell.gateway]\ndatabase_busy_timeout_seconds = 45\n");
+        let file = load(tmp.path()).expect("a positive busy timeout parses");
+        assert_eq!(
+            file.openshell.gateway.database_busy_timeout_seconds,
+            Some(45)
+        );
+
+        let tmp = write_tmp("[openshell.gateway]\ndatabase_busy_timeout_seconds = 0\n");
+        let err = load(tmp.path()).expect_err("a zero busy timeout must be rejected");
+        assert!(matches!(
+            err,
+            ConfigFileError::InvalidValue {
+                field: "openshell.gateway.database_busy_timeout_seconds",
                 ..
             }
         ));

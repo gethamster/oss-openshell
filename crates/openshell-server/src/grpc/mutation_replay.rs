@@ -663,6 +663,16 @@ fn replay_unavailable() -> Status {
 }
 
 fn storage_error(error: PersistenceError) -> Status {
+    if matches!(error, PersistenceError::Busy(_)) {
+        // The busy write did not run, and replay makes a retry with the same
+        // request_id safe whatever this call stored before it.
+        tracing::warn!(%error, "mutation admission storage was busy");
+        return rpc_error::unavailable(
+            "DATABASE_BUSY",
+            "mutation admission found the database busy; retry with the same request_id",
+            Duration::from_secs(1),
+        );
+    }
     tracing::warn!(%error, "mutation admission storage failed");
     Status::internal("mutation admission storage failed")
 }

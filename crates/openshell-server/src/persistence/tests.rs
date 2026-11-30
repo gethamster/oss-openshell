@@ -235,7 +235,7 @@ fn embedded_migrators_include_pagination_indexes() {
 #[tokio::test]
 async fn sqlite_in_memory_store_survives_pool_connection_replacement() {
     for url in ["sqlite::memory:", "sqlite://?mode=memory"] {
-        let store = super::sqlite::SqliteStore::connect(url, None)
+        let store = super::sqlite::SqliteStore::connect(url, None, None)
             .await
             .expect("connect to in-memory SQLite");
         store.migrate().await.expect("migrate in-memory SQLite");
@@ -292,12 +292,12 @@ async fn sqlite_pool_ceiling_defaults_and_honours_an_override() {
     let db_path = tmp.path().join("openshell.db");
     let url = format!("sqlite:{}?mode=rwc", db_path.display());
 
-    let unset = SqliteStore::connect(&url, None)
+    let unset = SqliteStore::connect(&url, None, None)
         .await
         .expect("connect to sqlite");
     assert_eq!(unset.max_connections(), DEFAULT_MAX_CONNECTIONS);
 
-    let raised = SqliteStore::connect(&url, Some(32))
+    let raised = SqliteStore::connect(&url, Some(32), None)
         .await
         .expect("connect to sqlite");
     assert_eq!(raised.max_connections(), 32);
@@ -309,7 +309,7 @@ async fn sqlite_pool_ceiling_defaults_and_honours_an_override() {
 async fn in_memory_sqlite_pins_the_pool_to_one_connection() {
     use super::sqlite::SqliteStore;
 
-    let store = SqliteStore::connect("sqlite::memory:", Some(32))
+    let store = SqliteStore::connect("sqlite::memory:", Some(32), None)
         .await
         .expect("connect to in-memory sqlite");
     assert_eq!(store.max_connections(), 1);
@@ -579,6 +579,49 @@ async fn sqlite_connect_switches_existing_rollback_journal_database_to_wal() {
     );
     store.close().await;
     assert_eq!(file_journal_mode(&db_path).await, "wal");
+}
+
+/// A lock held outside the store (another process on the file) that outlasts
+/// the busy timeout surfaces as the retryable `Busy` error, which the gateway
+/// reports as unavailable rather than as an internal failure.
+#[tokio::test]
+async fn sqlite_lock_held_past_the_busy_timeout_is_reported_as_busy() {
+    use sqlx::Connection;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let url = on_disk_store_url(&tmp.path().join("openshell.db"));
+    let store =
+        Store::connect_with_settings(&url, None, None, Some(std::time::Duration::from_millis(20)))
+            .await
+            .expect("connect to sqlite");
+
+    let mut outside = sqlx::sqlite::SqliteConnection::connect(&url)
+        .await
+        .expect("open a second connection");
+    sqlx::query("BEGIN IMMEDIATE")
+        .execute(&mut outside)
+        .await
+        .expect("hold the write lock");
+
+    let error = store
+        .put("sandbox", "busy", "busy", "default", b"blocked", None)
+        .await
+        .expect_err("the write cannot take the lock");
+    assert!(
+        matches!(error, PersistenceError::Busy(_)),
+        "expected Busy, got {error:?}"
+    );
+    let status = crate::grpc::persistence_error_to_status(error, "put sandbox");
+    assert_eq!(status.code(), tonic::Code::Unavailable);
+
+    sqlx::query("ROLLBACK")
+        .execute(&mut outside)
+        .await
+        .expect("release the write lock");
+    store
+        .put("sandbox", "busy", "busy", "default", b"written", None)
+        .await
+        .expect("the retry succeeds once the lock is free");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

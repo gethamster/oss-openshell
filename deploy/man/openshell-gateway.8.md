@@ -78,6 +78,15 @@ TLS.
     TOML key: `database_lock_max_connections`.
     Environment: **OPENSHELL_DB_LOCK_MAX_CONNECTIONS**.
 
+**--db-busy-timeout-seconds** *N*
+:   Seconds an on-disk SQLite connection waits for the database write lock
+    before a write fails as busy. The gateway already queues its own writes
+    in order, so this covers waits outside that queue, such as a WAL
+    checkpoint or slow storage. Must be at least 1. When unset, the gateway
+    uses **30**. Postgres ignores it.
+    TOML key: `database_busy_timeout_seconds`.
+    Environment: **OPENSHELL_DB_BUSY_TIMEOUT_SECONDS**.
+
 **--compute-driver** *DRIVER*
 :   Compute driver. Selects exactly one driver. Options: **podman**,
     **docker**, **kubernetes**, **vm**. When unset, the gateway

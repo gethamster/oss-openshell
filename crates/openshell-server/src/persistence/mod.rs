@@ -69,6 +69,11 @@ pub enum PersistenceError {
     /// request's guarded writes did not run; the operation is safe to retry.
     #[error("mutation lock timeout: {0}")]
     LockTimeout(String),
+    /// `SQLite` stayed locked past its busy timeout, so the statement did not
+    /// run and any open transaction rolled back; the operation is safe to
+    /// retry.
+    #[error("database busy: {0}")]
+    Busy(String),
 }
 
 impl PersistenceError {
@@ -475,6 +480,18 @@ impl Store {
         max_connections: Option<u32>,
         lock_max_connections: Option<u32>,
     ) -> CoreResult<Self> {
+        Self::connect_with_settings(url, max_connections, lock_max_connections, None).await
+    }
+
+    /// [`Store::connect_with_pool_sizes`] plus the `SQLite` busy timeout,
+    /// which keeps its 30-second default when `None`. `PostgreSQL`
+    /// ignores it.
+    pub async fn connect_with_settings(
+        url: &str,
+        max_connections: Option<u32>,
+        lock_max_connections: Option<u32>,
+        sqlite_busy_timeout: Option<std::time::Duration>,
+    ) -> CoreResult<Self> {
         if url.starts_with("postgres://") || url.starts_with("postgresql://") {
             if let Some(configured) = max_connections
                 && configured < postgres::MIN_MAX_CONNECTIONS
@@ -500,7 +517,7 @@ impl Store {
                     "ignoring the configured mutation lock pool ceiling: SQLite has no lock pool"
                 );
             }
-            let store = SqliteStore::connect(url, max_connections)
+            let store = SqliteStore::connect(url, max_connections, sqlite_busy_timeout)
                 .await
                 .map_err(|e| CoreError::execution(e.to_string()))?;
             store
@@ -1460,7 +1477,24 @@ fn map_db_error(error: &sqlx::Error) -> PersistenceError {
             .or_else(|| infer_sqlite_unique_constraint(db.message()));
         return PersistenceError::unique_violation(constraint, Some(db.message().to_string()));
     }
+    if let sqlx::Error::Database(db) = error
+        && is_sqlite_busy(db.as_ref())
+    {
+        return PersistenceError::Busy(error.to_string());
+    }
     PersistenceError::Database(error.to_string())
+}
+
+/// Whether `SQLite` refused the statement because another connection held
+/// the lock: `SQLITE_BUSY` or `SQLITE_LOCKED`, with any extended code.
+fn is_sqlite_busy(db: &dyn sqlx::error::DatabaseError) -> bool {
+    const SQLITE_BUSY: i32 = 5;
+    const SQLITE_LOCKED: i32 = 6;
+    db.try_downcast_ref::<sqlx::sqlite::SqliteError>().is_some()
+        && db
+            .code()
+            .and_then(|code| code.parse::<i32>().ok())
+            .is_some_and(|code| matches!(code & 0xff, SQLITE_BUSY | SQLITE_LOCKED))
 }
 
 fn infer_sqlite_unique_constraint(message: &str) -> Option<String> {
