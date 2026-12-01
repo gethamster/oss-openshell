@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-FileCopyrightText: Copyright (c) 2026 Hamster
+# SPDX-FileCopyrightText: Copyright (c) 2026 Wheel Go Fast Ltd. (Hamster)
 # SPDX-License-Identifier: Apache-2.0
 
 """Verify download fallback and fail-closed checksum handling without network."""

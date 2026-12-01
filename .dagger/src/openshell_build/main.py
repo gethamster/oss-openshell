@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 Hamster
+# SPDX-FileCopyrightText: Copyright (c) 2026 Wheel Go Fast Ltd. (Hamster)
 # SPDX-License-Identifier: Apache-2.0
 
 """Use the repository's locked Nix release toolchain on Foundry."""
