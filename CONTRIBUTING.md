@@ -26,17 +26,19 @@ what is different here.
 4. Open a pull request and fill in the template: what changes, why, and how you
    checked it.
 
-## Contribution sign-off
+## Contributor License Agreement
 
-<!-- TODO(Max): decide between the Developer Certificate of Origin (DCO) and a Contributor Licence Agreement (CLA), then replace this section. Upstream requires DCO sign-off (see DCO). -->
-**DCO or CLA: to be decided.** Upstream OpenShell asks every contributor to sign
-off each commit under the [Developer Certificate of Origin](DCO)
-(`git commit -s`). For this fork we will ask either for the same sign-off or for a
-contributor licence agreement, and this section will say which before we accept
-outside contributions. Signing off your commits now does no harm.
+Before we can merge your first pull request, you sign our
+[Contributor License Agreement](CLA.md) (CLA) once. CLA Assistant asks you on
+that pull request and records your signature; it then covers all your later
+contributions to Hamster's repositories. The agreement is based on the Apache
+Individual Contributor License Agreement. You keep the copyright in your work,
+and you grant Hamster a licence to use it, including the right to relicense
+it. To sign on behalf of a company, contact max@tryhamster.com.
 
-By contributing, you agree that your contribution is licensed under the
-[Apache License 2.0](LICENSE).
+The agreement covers contributions to this fork. A change you send upstream
+instead follows upstream's rules, which ask for a
+[Developer Certificate of Origin](DCO) sign-off on each commit.
 
 ## The Critical Rule
 
