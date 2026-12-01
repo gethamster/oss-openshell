@@ -2067,18 +2067,21 @@ impl PodmanComputeDriver {
                 let bundle =
                     extract_first_tar_entry(&archive).map_err(ComputeDriverError::Precondition)?;
                 let metadata = crate::isolation::restart_metadata_from_slice(&bundle)?;
-                if metadata.generation == generation.as_str() && encoded_authentication.is_empty() {
-                    return span_status.finish(Ok(()));
-                }
                 if metadata.generation != generation.as_str() {
                     return span_status.finish(Err(ComputeDriverError::Precondition(format!(
                         "Podman sandbox is already running generation {}",
                         metadata.generation
                     ))));
                 }
-                // A non-empty bundle for the same generation comes from
-                // gateway startup recovery. Restart both containers so the
-                // in-memory launch session changes atomically on both sides.
+                // The pair already runs this generation. Gateway startup
+                // recovery sends fresh launch credentials, but the workload
+                // accepts only the supervisor process it pinned at launch, and
+                // that process reconnects to the restarted gateway on its own.
+                // Keep both containers and every process in the workload.
+                if !encoded_authentication.is_empty() {
+                    info!(sandbox_id = %sandbox_id, "Keeping the running Podman sandbox and its supervisor across gateway recovery");
+                }
+                return span_status.finish(Ok(()));
             }
             self.client.stop_container(&container.id, 0).await?;
             self.wait_for_container_stopped(sandbox_id, &container.id)

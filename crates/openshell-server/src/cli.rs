@@ -793,6 +793,13 @@ fn prepare_server_config_with_drivers(
         config.image_preparation_timeout_seconds = seconds;
     }
 
+    if let Some(stop) = file
+        .as_ref()
+        .and_then(|f| f.openshell.gateway.stop_sandboxes_on_shutdown)
+    {
+        config.stop_sandboxes_on_shutdown = stop;
+    }
+
     if let Some(limit) = file
         .as_ref()
         .and_then(|f| f.openshell.gateway.mutation_admission_limit_per_caller)

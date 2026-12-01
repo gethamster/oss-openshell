@@ -1381,6 +1381,9 @@ pub struct ComputeRuntime {
     driver_process: Option<Arc<ManagedDriverProcess>>,
     default_image: String,
     image_preparation_timeout_seconds: u32,
+    /// Set from gateway configuration; the runtime alone keeps upstream's
+    /// stop-on-shutdown behavior.
+    stop_sandboxes_on_shutdown: bool,
     provisioning_repair_window_ms: i64,
     sandbox_updates_enabled: bool,
     update_recovery_sweep: Arc<tokio::sync::Semaphore>,
@@ -1508,6 +1511,7 @@ impl ComputeRuntime {
             driver_process,
             default_image,
             image_preparation_timeout_seconds: 1800,
+            stop_sandboxes_on_shutdown: true,
             provisioning_repair_window_ms: 300_000,
             sandbox_updates_enabled: false,
             update_recovery_sweep: Arc::new(tokio::sync::Semaphore::new(1)),
@@ -1797,6 +1801,13 @@ impl ComputeRuntime {
 
     /// Validate the budget once at startup. Persisted attempts keep their
     /// original deadline even if the operator changes this value on restart.
+    /// Whether graceful shutdown stops running sandboxes of a driver whose
+    /// lifecycle the gateway manages. Startup recovery runs either way.
+    pub(crate) fn with_stop_sandboxes_on_shutdown(mut self, stop: bool) -> Self {
+        self.stop_sandboxes_on_shutdown = stop;
+        self
+    }
+
     pub(crate) fn with_image_preparation_timeout(mut self, seconds: u32) -> Result<Self, String> {
         if !(1..=86_400).contains(&seconds) {
             return Err("image_preparation_timeout_seconds must be between 1 and 86400".into());
@@ -4643,6 +4654,15 @@ impl ComputeRuntime {
     /// Drivers request this sweep through their startup capability snapshot.
     async fn stop_persisted_sandboxes_on_shutdown(&self) -> Result<(), String> {
         if !self.driver_info.gateway_manages_lifecycle {
+            return Ok(());
+        }
+        if !self.stop_sandboxes_on_shutdown
+            && sandboxes_outlive_driver(self.configured_driver_name())
+        {
+            // Running sandboxes and their supervisors outlive this gateway;
+            // the supervisors reconnect to the next one, and its startup
+            // recovery adopts them.
+            info!("Leaving running sandboxes up across gateway shutdown");
             return Ok(());
         }
 
@@ -7667,6 +7687,13 @@ fn is_failed_main_process_result(sandbox: &Sandbox) -> bool {
         })
 }
 
+/// Whether a driver's running sandboxes and their supervisors live on without
+/// the driver process: containers of the container runtime do, VM guests,
+/// whose supervisor is a child of the driver, do not.
+fn sandboxes_outlive_driver(driver_name: &str) -> bool {
+    matches!(driver_name, "docker" | "podman")
+}
+
 fn should_restart_main_process(policy: i32, exit_code: i32) -> bool {
     match SandboxRestartPolicy::try_from(policy).unwrap_or(SandboxRestartPolicy::Never) {
         SandboxRestartPolicy::Always => true,
@@ -9423,6 +9450,7 @@ pub fn new_test_runtime_with_driver(
         driver_process: None,
         default_image: "openshell/sandbox:test".to_string(),
         image_preparation_timeout_seconds: 1800,
+        stop_sandboxes_on_shutdown: true,
         provisioning_repair_window_ms: 300_000,
         sandbox_updates_enabled: false,
         update_recovery_sweep: Arc::new(tokio::sync::Semaphore::new(1)),
@@ -10995,6 +11023,7 @@ mod tests {
             driver_process: None,
             default_image: "openshell/sandbox:test".to_string(),
             image_preparation_timeout_seconds: 1800,
+            stop_sandboxes_on_shutdown: true,
             provisioning_repair_window_ms: 300_000,
             sandbox_updates_enabled: false,
             update_recovery_sweep: Arc::new(Semaphore::new(1)),
@@ -18892,6 +18921,32 @@ mod tests {
             watch_rx.try_recv(),
             Err(tokio::sync::broadcast::error::TryRecvError::Closed)
         ));
+    }
+
+    #[tokio::test]
+    async fn shutdown_can_leave_container_sandboxes_running_but_not_vm_guests() {
+        for (driver_name, stops) in [("docker", false), ("podman", false), ("vm", true)] {
+            let driver = ControlledDriver::new();
+            let runtime = test_runtime_with_gateway_managed_lifecycle(driver.clone(), driver_name)
+                .await
+                .with_stop_sandboxes_on_shutdown(false);
+            runtime
+                .store
+                .put_message(&sandbox_record("sb-ready", "ready", SandboxPhase::Ready))
+                .await
+                .unwrap();
+
+            runtime
+                .stop_persisted_sandboxes_on_shutdown()
+                .await
+                .unwrap();
+
+            assert_eq!(
+                !driver.stop_requests().is_empty(),
+                stops,
+                "{driver_name} sandboxes stop on shutdown: {stops}"
+            );
+        }
     }
 
     #[tokio::test]

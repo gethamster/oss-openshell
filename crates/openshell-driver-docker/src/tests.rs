@@ -4716,3 +4716,46 @@ fn normalize_pull_reference_appends_latest_only_when_untagged() {
         "registry:5000/team/app:v1"
     );
 }
+
+#[test]
+fn driver_restart_keeps_only_supervisors_of_running_workloads() {
+    let container = |id: &str, state| ContainerSummary {
+        labels: Some(HashMap::from([(
+            LABEL_SANDBOX_ID.to_string(),
+            id.to_string(),
+        )])),
+        state: Some(state),
+        ..Default::default()
+    };
+    let running = running_workload_sandbox_ids(&[
+        container("live", ContainerSummaryStateEnum::RUNNING),
+        container("stopped", ContainerSummaryStateEnum::EXITED),
+    ]);
+    assert_eq!(running, HashSet::from(["live".to_string()]));
+
+    let supervisor = Some(LABEL_ISOLATION_ROLE_SUPERVISOR);
+    let of = |id| container(id, ContainerSummaryStateEnum::RUNNING);
+    assert!(keeps_supervisor_across_driver_restart(
+        supervisor,
+        &of("live"),
+        &running
+    ));
+    assert!(!keeps_supervisor_across_driver_restart(
+        supervisor,
+        &of("stopped"),
+        &running
+    ));
+    assert!(!keeps_supervisor_across_driver_restart(
+        supervisor,
+        &of("gone"),
+        &running
+    ));
+    // Staging and identity helpers never outlive the driver that started them.
+    for role in [LABEL_ISOLATION_ROLE_STAGING, LABEL_ISOLATION_ROLE_IDENTITY] {
+        assert!(!keeps_supervisor_across_driver_restart(
+            Some(role),
+            &of("live"),
+            &running
+        ));
+    }
+}

@@ -2698,6 +2698,7 @@ async fn build_compute_runtime(
         .and_then(|runtime| {
             runtime.with_image_preparation_timeout(config.image_preparation_timeout_seconds)
         })
+        .map(|runtime| runtime.with_stop_sandboxes_on_shutdown(config.stop_sandboxes_on_shutdown))
         .and_then(|runtime| {
             runtime
                 .with_provisioning_repair_window_seconds(config.provisioning_repair_window_seconds)

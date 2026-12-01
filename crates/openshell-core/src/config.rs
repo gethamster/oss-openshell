@@ -484,6 +484,12 @@ pub struct Config {
     /// sandbox attempts, in seconds. Must be between 1 and 86400, inclusive.
     pub image_preparation_timeout_seconds: u32,
 
+    /// Whether graceful gateway shutdown stops running Docker and Podman
+    /// sandboxes. When false, they keep running and their supervisors
+    /// reconnect to the next gateway. VM sandboxes always stop. This fork
+    /// defaults to false; upstream stops them.
+    pub stop_sandboxes_on_shutdown: bool,
+
     /// Provisioning repair window, in seconds. The first authenticated
     /// supervisor configuration report starts admission repair, which stays
     /// armed until Ready. Must be between 1 and 86400, inclusive.
@@ -1376,6 +1382,7 @@ impl Config {
             max_ssh_connections_per_sandbox: DEFAULT_MAX_CONNECTIONS_PER_SANDBOX,
             max_service_connections_per_sandbox: DEFAULT_MAX_CONNECTIONS_PER_SANDBOX,
             image_preparation_timeout_seconds: 1800,
+            stop_sandboxes_on_shutdown: false,
             provisioning_repair_window_seconds: 300,
             mutation_admission_limit_per_caller: DEFAULT_MUTATION_ADMISSION_LIMIT_PER_CALLER,
             mutation_replay_window_seconds: DEFAULT_MUTATION_REPLAY_WINDOW_SECONDS,

@@ -385,11 +385,30 @@ async fn authenticated_replacement_restart_and_removal(cx: &mut Context) -> test
     .await?
     .success()?
     .expect_stdout("B\n")?;
+    // A process started before the gateway restart must still be the same
+    // process afterwards: the restart keeps the workload and its supervisor.
+    let long_running = sandbox
+        .exec([
+            "/bin/sh",
+            "-c",
+            "nohup sleep 3600 >/dev/null 2>&1 & echo $!",
+        ])
+        .await?
+        .success()?
+        .stdout
+        .trim()
+        .to_string();
     restart_owned_gateway().await;
     sandbox
         .wait_ready()
         .await
         .context("same sandbox ready after gateway restart")?;
+    let still_running = format!("kill -0 {long_running} && echo alive");
+    sandbox
+        .exec(["/bin/sh", "-c", still_running.as_str()])
+        .await?
+        .expect_stdout("alive\n")
+        .context("a process started before the gateway restart is still running")?;
     sandbox
         .exec([
             "/bin/sh",
