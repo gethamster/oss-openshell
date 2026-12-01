@@ -1,8 +1,11 @@
 # Managed System releases
 
 `release.json` runs the System federation release through the managed Dagger
-controller. Set `OPENSHELL_VERSION` to the accepted `0.1.6-system.N` version in
-the controller configuration; that value is part of the build identity.
+controller. Set `OPENSHELL_VERSION` to the accepted `0.1.N-system.M` version in
+the controller configuration, named after the upstream base (for example
+`0.1.11-system.1`); that value is part of the build identity. Each release
+ships the CLI, the gateway, and the Docker and Podman compute drivers the
+gateway starts from its own directory.
 
 Linux workers use the pinned Nix image and this repository's `flake.lock`, Rust
 toolchain, GNU sysroots and musl CLI targets. The release shell realizes only

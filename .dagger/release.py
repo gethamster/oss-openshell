@@ -84,11 +84,12 @@ def test(gateway):
 def build(version, cli, gateway):
     output = Path('dist-native')
     output.mkdir(exist_ok=True)
-    # The gateway starts the Docker compute driver as a separate program found
-    # next to it, so a release ships the driver with the gateway.
+    # The gateway starts the Docker and Podman compute drivers as separate
+    # programs found next to it, so a release ships them with the gateway.
     for package, binary, target in [('openshell-cli', 'openshell', cli),
                                     ('openshell-gateway', 'openshell-gateway', gateway),
-                                    ('openshell-driver-docker', 'openshell-driver-docker', gateway)]:
+                                    ('openshell-driver-docker', 'openshell-driver-docker', gateway),
+                                    ('openshell-driver-podman', 'openshell-driver-podman', gateway)]:
         run(['cargo', 'auditable', 'build', '--locked', '--release', '--target', target,
              '--package', package, '--bin', binary])
         path = Path(os.environ.get('CARGO_TARGET_DIR', 'target')) / target / 'release' / binary
