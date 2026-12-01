@@ -127,7 +127,8 @@ paths, prompts, credentials, provider or model names, or user content. To turn i
 off, set `OPENSHELL_TELEMETRY_ENABLED=false` on the gateway, or
 `server.telemetryEnabled=false` for Helm installs. To leave it out of the binary
 entirely, build `openshell-core` without its default `telemetry` feature.
-<!-- TODO(Max): decide whether this fork's builds and Hamster OSS should turn upstream telemetry off by default. -->
+Hamster OSS installs turn it off; builds of this fork used on their own keep
+upstream's default.
 
 ## Notice and Disclaimer
 
