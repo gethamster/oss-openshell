@@ -22,6 +22,7 @@ whether upstream has an equivalent.
 | Providers | Cursor credential renewal in the gateway: refresh strategy `cursor_api_key_exchange` (enum value 7, see [wire numbering](#wire-numbering)) | No |
 | Providers | Renew expiring provider credentials for running workloads, with a bounded retry cadence and credential identity required for expired generations | No |
 | Providers | Back off repeated unexplained refresh failures, doubling up to the one-hour configuration retry | No |
+| Providers | A sandbox still starts when one provider's stored credential is gone: that provider's stored credentials are left out with readiness `CredentialExpired` and a warning, and every other provider still resolves. Any other resolution failure still fails closed. Upstream fails the whole provider environment | No (deliberate divergence) |
 | Mutation replay | A provider handler that proves it made no change (provider already exists on create, missing on update) records the refusal; a retry with the same request ID replays `ALREADY_EXISTS` or `NOT_FOUND` | No |
 | Kubernetes driver | Reserve and meter hosted sandbox allocations (`billing.rs`), with durable receipts reconciled across restarts | No (Hamster-specific) |
 | Images | The supervisor image carries `libgcc_s` for Rust's GNU unwinder | No |
