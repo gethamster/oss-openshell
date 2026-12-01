@@ -46,7 +46,6 @@ async fn mutate(store: &Store, mutator: usize, index: usize) -> Result<(), Persi
             b"claimed",
             None,
             u64::MAX,
-            None,
         )
         .await?
         .expect("the cap is never reached");
@@ -87,9 +86,16 @@ async fn concurrent_driver_events_and_mutations_never_see_a_locked_database() {
     );
     // A busy timeout far below the burst's length: any writer left to
     // SQLite's own busy wait would fail with "database is locked".
-    let store = Store::connect_with_settings(&url, None, None, Some(Duration::from_millis(10)))
-        .await
-        .expect("connect to on-disk sqlite");
+    let store = Store::try_connect_with_database_auth(
+        &url,
+        None,
+        None,
+        openshell_core::config::DatabaseAuthMode::Default,
+        Some(Duration::from_millis(10)),
+    )
+    .await
+    .expect("valid sqlite settings")
+    .expect("connect to on-disk sqlite");
     let runtime = Arc::new(ComputeRuntime {
         store: Arc::new(store),
         ..test_runtime(Arc::new(TestDriver::default())).await

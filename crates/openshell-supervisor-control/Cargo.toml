@@ -25,5 +25,8 @@ tokio-stream = { workspace = true }
 tonic = { workspace = true }
 tracing = { workspace = true }
 
+[dev-dependencies]
+prost = { workspace = true }
+
 [lints]
 workspace = true

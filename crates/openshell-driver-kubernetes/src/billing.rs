@@ -290,8 +290,8 @@ pub async fn observe(client: Client, object: &DynamicObject) -> Result<()> {
     if value["cpuMillis"] != cpu || value["memoryBytes"] != memory {
         return Err("allocation differs from admitted capacity".into());
     }
-    value["allocatedAt"] = json!(at.0.to_rfc3339());
-    value["observedAt"] = json!(k8s_openapi::chrono::Utc::now().to_rfc3339());
+    value["allocatedAt"] = json!(at.0.to_string());
+    value["observedAt"] = json!(k8s_openapi::jiff::Timestamp::now().to_string());
     value["releasedAt"] = Value::Null;
     billing.save(generation, "json", &value)?;
     billing
@@ -311,7 +311,7 @@ pub async fn release(generation: &str) -> Result<()> {
     let mut value: Value = serde_json::from_slice(&fs::read(&path).map_err(|_| "missing receipt")?)
         .map_err(|_| "invalid receipt")?;
     if value["releasedAt"].is_null() {
-        let now = json!(k8s_openapi::chrono::Utc::now().to_rfc3339());
+        let now = json!(k8s_openapi::jiff::Timestamp::now().to_string());
         value["releasedAt"] = now.clone();
         value["observedAt"] = now;
         billing.save(generation, "json", &value)?;

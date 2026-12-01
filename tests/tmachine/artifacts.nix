@@ -82,31 +82,6 @@ let
       '';
     };
 
-  conformanceTestArchive = mkTestArchive {
-    name = "openshell-conformance";
-    workspacePath = "tests/suites/conformance";
-    manifestPath = "tests/suites/conformance/Cargo.toml";
-    package = "openshell-test-conformance-cli";
-    target = muslToolchain.target;
-    output = "artifacts/test-archives/${muslToolchain.target}/openshell-conformance-tests.tar";
-  };
-  providerRefreshKeycloakArchive = mkTestArchive {
-    name = "provider-refresh-keycloak";
-    workspacePath = "tests/suites/features";
-    manifestPath = "tests/suites/features/Cargo.toml";
-    package = "openshell-test-feature-provider-refresh-keycloak";
-    target = muslToolchain.target;
-    output = "artifacts/test-archives/${muslToolchain.target}/provider-refresh-keycloak-tests.tar";
-  };
-  ociImageArchive = mkTestArchive {
-    name = "oci-image";
-    workspacePath = "tests/suites/features";
-    manifestPath = "tests/suites/features/Cargo.toml";
-    package = "openshell-test-feature-oci-image";
-    target = muslToolchain.target;
-    output = "artifacts/test-archives/${muslToolchain.target}/oci-image-tests.tar";
-  };
-
   # Follow-up: binaries that do not yet run in the rootless tmachine guest. Each
   # entry says what it needs. Entries marked "wrapper lane" still run in the
   # wrapper-based Podman lane (`mise run e2e:podman:ci`), so they are covered
@@ -127,18 +102,12 @@ let
     "provider_auto_create"
     # Needs the SPIFFE fixtures that the wrapper sets up. Wrapper lane.
     "provider_token_exchange"
-    # One test times out reaching support-container IPs from the sandbox in the
-    # rootless guest; the other tests in the binary pass. Nextest archive
-    # filters cannot select individual tests, so keep the complete binary here.
-    "proxy_egress_pipeline"
-    # Conformance covers stop/start workspace preservation and deletion while
-    # stopped. The remaining canonical-main, TTY, attachment replay, and
-    # no-keep cases still need migration. Nextest archive filters cannot select
-    # individual tests, so keep the complete binary in the follow-up bucket.
+    # Holds only the on-failure restart test until #5507; the rest moved to
+    # testkit. Nextest archive filters cannot select individual tests, so keep
+    # the complete binary in the follow-up bucket.
     "sandbox_lifecycle"
     # Needs a prebuilt musl DNS probe in guest artifact mode; tracked in #3009.
     "transparent_tcp"
-    "workspace_lifecycle"
   ];
   podmanE2eArchiveFilter =
     let
@@ -182,14 +151,6 @@ let
     '';
   };
 
-  podmanDriverArchive = mkTestArchive {
-    name = "podman-driver";
-    workspacePath = "tests/suites/drivers";
-    manifestPath = "tests/suites/drivers/Cargo.toml";
-    package = "openshell-test-suite-podman";
-    target = muslToolchain.target;
-    output = "artifacts/test-archives/${muslToolchain.target}/openshell-podman-tests.tar";
-  };
   podmanE2eArchive = mkTestArchive {
     name = "podman-e2e";
     workspacePath = "e2e/rust";
@@ -203,10 +164,6 @@ let
 in
 rec {
   inherit
-    conformanceTestArchive
-    providerRefreshKeycloakArchive
-    ociImageArchive
-    podmanDriverArchive
     podmanE2eArchive
     podmanE2eCiTests
     ;
@@ -244,6 +201,8 @@ rec {
 
       cargo build --target ${gnuToolchain.target} \
         -p openshell-gateway \
+        -p openshell-driver-podman \
+        -p openshell-driver-docker \
         -p openshell-supervisor
 
       install -D -m 0755 \
@@ -257,6 +216,14 @@ rec {
       install -D -m 0755 \
         target/${gnuToolchain.target}/debug/openshell-gateway \
         artifacts/binaries/${gnuToolchain.target}/openshell-gateway
+
+      install -D -m 0755 \
+        target/${gnuToolchain.target}/debug/openshell-driver-podman \
+        artifacts/binaries/${gnuToolchain.target}/openshell-driver-podman
+
+      install -D -m 0755 \
+        target/${gnuToolchain.target}/debug/openshell-driver-docker \
+        artifacts/binaries/${gnuToolchain.target}/openshell-driver-docker
 
       install -D -m 0755 \
         target/${gnuToolchain.target}/debug/openshell-supervisor \
@@ -316,17 +283,9 @@ rec {
   testArchives = pkgs.writeShellApplication {
     name = "build-artifacts-test-archives";
     runtimeInputs = [
-      conformanceTestArchive
-      providerRefreshKeycloakArchive
-      ociImageArchive
-      podmanDriverArchive
       podmanE2eArchive
     ];
     text = ''
-      build-openshell-conformance-test-archive
-      build-provider-refresh-keycloak-test-archive
-      build-oci-image-test-archive
-      build-podman-driver-test-archive
       build-podman-e2e-test-archive
     '';
   };
@@ -375,6 +334,12 @@ rec {
       install -D -m 0755 \
         artifacts/binaries/${gnuToolchain.target}/openshell-supervisor \
         deploy/docker/.build/prebuilt-binaries/${dockerArch}/openshell-supervisor
+
+      for driver in openshell-driver-docker openshell-driver-podman; do
+        install -D -m 0755 \
+          artifacts/binaries/${gnuToolchain.target}/$driver \
+          deploy/docker/.build/prebuilt-binaries/${dockerArch}/$driver
+      done
 
       install -D -m 0755 \
         artifacts/binaries/${muslToolchain.target}/openshell-sandbox \
@@ -436,6 +401,8 @@ rec {
         OPENSHELL_GATEWAY_BINARY="$root/artifacts/binaries/${gnuToolchain.target}/openshell-gateway" \
         OPENSHELL_PROVER_BINARY="$root/artifacts/binaries/${muslToolchain.target}/openshell-prover" \
         OPENSHELL_DRIVER_VM_BINARY="$root/artifacts/binaries/${gnuToolchain.target}/openshell-driver-vm" \
+        OPENSHELL_DRIVER_PODMAN_BINARY="$root/artifacts/binaries/${gnuToolchain.target}/openshell-driver-podman" \
+        OPENSHELL_DRIVER_DOCKER_BINARY="$root/artifacts/binaries/${gnuToolchain.target}/openshell-driver-docker" \
         OPENSHELL_DEB_VERSION="$package_version" \
         OPENSHELL_DEB_ARCH=${dockerArch} \
         OPENSHELL_OUTPUT_DIR="$root/artifacts/packages" \
@@ -471,6 +438,8 @@ rec {
       for binary in \
         artifacts/binaries/${muslToolchain.target}/openshell \
         artifacts/binaries/${gnuToolchain.target}/openshell-gateway \
+        artifacts/binaries/${gnuToolchain.target}/openshell-driver-podman \
+        artifacts/binaries/${gnuToolchain.target}/openshell-driver-docker \
         artifacts/binaries/${muslToolchain.target}/openshell-prover; do
         if [[ ! -x "$binary" ]]; then
           echo "missing $binary; run build-artifacts-binaries first" >&2
@@ -489,6 +458,8 @@ rec {
           --volume "$root:/repo:ro" \
           --volume "$root/artifacts/binaries/${muslToolchain.target}/openshell:/binaries/openshell:ro" \
           --volume "$root/artifacts/binaries/${gnuToolchain.target}/openshell-gateway:/binaries/openshell-gateway:ro" \
+          --volume "$root/artifacts/binaries/${gnuToolchain.target}/openshell-driver-podman:/binaries/openshell-driver-podman:ro" \
+          --volume "$root/artifacts/binaries/${gnuToolchain.target}/openshell-driver-docker:/binaries/openshell-driver-docker:ro" \
           --volume "$root/artifacts/binaries/${muslToolchain.target}/openshell-prover:/binaries/openshell-prover:ro" \
           --volume "$output_dir:/out" \
           --volume openshell-rpm-cargo:/root/.cargo/registry \
