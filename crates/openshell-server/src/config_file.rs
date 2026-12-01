@@ -171,6 +171,11 @@ pub struct GatewayFileSection {
     /// includes pulling its supervisor and runtime images.
     #[serde(default)]
     pub image_preparation_timeout_seconds: Option<u32>,
+    /// Stop running local sandboxes when the gateway shuts down (`true`, the
+    /// upstream behavior) or keep them running across a restart (`false`, the
+    /// default here).
+    #[serde(default)]
+    pub stop_sandboxes_on_shutdown: Option<bool>,
     /// Admission repair window in seconds, between 1 and 86400.
     #[serde(default)]
     pub provisioning_repair_window_seconds: Option<i64>,

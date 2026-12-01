@@ -2192,6 +2192,7 @@ impl DockerComputeDriver {
         // A valid accepted update can temporarily have no workload container.
         // Its runtime channel/key resources are not orphans during that gap.
         sandbox_ids.extend(image_update::pending_ids(&self.config)?);
+        let running_workloads = running_workload_sandbox_ids(&sandboxes);
 
         let filters = managed_resource_label_filters(&self.config.sandbox_namespace, []);
         let auxiliary = self
@@ -2218,6 +2219,13 @@ impl DockerComputeDriver {
                         | LABEL_ISOLATION_ROLE_IDENTITY
                 )
             ) {
+                continue;
+            }
+            if keeps_supervisor_across_driver_restart(role, &container, &running_workloads) {
+                // The running workload depends on this supervisor. It stays
+                // until the gateway's startup StartSandbox replaces it with
+                // fresh credentials, so the workload is frozen only for that
+                // swap instead of for the whole driver and gateway startup.
                 continue;
             }
             let Some(target) = summary_container_target(&container) else {
@@ -2284,6 +2292,57 @@ impl DockerComputeDriver {
         }
 
         Ok(())
+    }
+
+    /// Watch a still-running supervisor of `container` that this driver
+    /// process did not start, typically one that outlived a gateway restart.
+    /// Returns whether the sandbox has a running supervisor now watched.
+    async fn adopt_running_supervisor(&self, container: &ContainerSummary) -> Result<bool, Status> {
+        let Some(sandbox) = sandbox_from_container_summary(container) else {
+            return Ok(false);
+        };
+        {
+            let processes = self.control_processes.lock().await;
+            if processes
+                .get(&sandbox.id)
+                .is_some_and(|process| !process.task.is_finished())
+            {
+                return Ok(true);
+            }
+        }
+        let supervisor_name = format!("{}-supervisor", container_name_for_sandbox(&sandbox));
+        let supervisor = match self.docker.inspect_container(&supervisor_name, None).await {
+            Ok(supervisor) => supervisor,
+            Err(error) if is_not_found_error(&error) => return Ok(false),
+            Err(error) => return Err(internal_status("inspect Docker supervisor", error)),
+        };
+        let running = supervisor
+            .state
+            .as_ref()
+            .is_some_and(|state| state.running == Some(true));
+        let owned = supervisor
+            .config
+            .as_ref()
+            .and_then(|config| config.labels.as_ref())
+            .is_some_and(|labels| {
+                labels.get(LABEL_SANDBOX_ID) == Some(&sandbox.id)
+                    && labels.get(LABEL_ISOLATION_ROLE).map(String::as_str)
+                        == Some(LABEL_ISOLATION_ROLE_SUPERVISOR)
+            });
+        let (true, true, Some(supervisor_id), Some(container_id)) = (
+            running,
+            owned,
+            supervisor.id,
+            summary_container_target(container),
+        ) else {
+            return Ok(false);
+        };
+        info!(sandbox_id = %sandbox.id, supervisor_id = %supervisor_id,
+            "Keeping the running Docker supervisor; it reconnects to the gateway on its own");
+        let failure_context = self.control_failure_context(sandbox.clone(), container_id);
+        let process = monitor_docker_supervisor(sandbox.id.clone(), supervisor_id, failure_context);
+        self.replace_control_process(&sandbox.id, process).await;
+        Ok(true)
     }
 
     async fn ensure_control_process_for_container(
@@ -2656,6 +2715,13 @@ impl DockerComputeDriver {
         if !container_state_needs_start(state) {
             adopt_or_verify_docker_start_generation(resolved_sandbox_id, &self.config, generation)
                 .await?;
+            // The workload accepts only the supervisor process it pinned at
+            // launch (a replacement needs a takeover grant), and that process
+            // reconnects to a restarted gateway on its own. Keep it, and the
+            // workload's processes with it, instead of replacing it.
+            if self.adopt_running_supervisor(&container).await? {
+                return Ok(true);
+            }
             if launch_authentication.is_empty() {
                 self.ensure_control_process_for_container(&container)
                     .await?;
@@ -5785,16 +5851,39 @@ async fn spawn_docker_control_process(
             "start Docker supervisor container: {error}"
         )));
     }
-    let sandbox_id = sandbox.id.clone();
+    let supervisor_id = created.id;
+    let readiness_container_id = failure_context.container_id.clone();
+    let readiness_sandbox_id = sandbox.id.clone();
+    let readiness_failures = failure_context.failures.clone();
+    let process =
+        monitor_docker_supervisor(sandbox.id.clone(), supervisor_id.clone(), failure_context);
+    if let Err(error) = Box::pin(wait_for_docker_supervisor_ready(
+        docker,
+        &supervisor_id,
+        &readiness_container_id,
+        &readiness_sandbox_id,
+        &readiness_failures,
+    ))
+    .await
+    {
+        stop_docker_control_process(process).await;
+        return Err(error);
+    }
+    Ok(process)
+}
+
+/// Watch a supervisor container until it exits or the driver stops it. An
+/// unexpected exit stops the workload, which cannot run without it.
+fn monitor_docker_supervisor(
+    sandbox_id: String,
+    supervisor_id: String,
+    failure_context: DockerRuntimeFailureContext,
+) -> DockerControlProcess {
     let (shutdown, mut shutdown_requested) = oneshot::channel();
     let intentional_shutdown = Arc::new(AtomicBool::new(false));
     let monitored_shutdown = intentional_shutdown.clone();
-    let supervisor_id = created.id;
-    let monitored_supervisor_id = supervisor_id.clone();
+    let monitored_supervisor_id = supervisor_id;
     let monitored_docker = failure_context.docker.clone();
-    let readiness_container_id = failure_context.container_id.clone();
-    let readiness_sandbox_id = sandbox_id.clone();
-    let readiness_failures = failure_context.failures.clone();
     let task = tokio::spawn(async move {
         let remove_supervisor = || {
             monitored_docker.remove_container(
@@ -5860,24 +5949,11 @@ async fn spawn_docker_control_process(
             },
         }
     });
-    let process = DockerControlProcess {
+    DockerControlProcess {
         shutdown: Some(shutdown),
         intentional_shutdown,
         task,
-    };
-    if let Err(error) = Box::pin(wait_for_docker_supervisor_ready(
-        docker,
-        &supervisor_id,
-        &readiness_container_id,
-        &readiness_sandbox_id,
-        &readiness_failures,
-    ))
-    .await
-    {
-        stop_docker_control_process(process).await;
-        return Err(error);
     }
-    Ok(process)
 }
 
 async fn wait_for_docker_supervisor_ready(
@@ -6912,6 +6988,32 @@ fn summary_container_name(summary: &ContainerSummary) -> Option<String> {
         .and_then(|names| names.first())
         .map(|name| name.trim_start_matches('/').to_string())
         .filter(|name| !name.is_empty())
+}
+
+/// Sandbox ids whose workload container is running.
+fn running_workload_sandbox_ids(workloads: &[ContainerSummary]) -> HashSet<String> {
+    workloads
+        .iter()
+        .filter(|container| container.state == Some(ContainerSummaryStateEnum::RUNNING))
+        .filter_map(|container| container.labels.as_ref()?.get(LABEL_SANDBOX_ID).cloned())
+        .collect()
+}
+
+/// Whether driver startup keeps an auxiliary container: only the supervisor of
+/// a workload that is still running. Its workload waits a bounded time for an
+/// attached supervisor, so removing it before the gateway asks for the sandbox
+/// again would end every process in it.
+fn keeps_supervisor_across_driver_restart(
+    role: Option<&str>,
+    container: &ContainerSummary,
+    running_workloads: &HashSet<String>,
+) -> bool {
+    role == Some(LABEL_ISOLATION_ROLE_SUPERVISOR)
+        && container
+            .labels
+            .as_ref()
+            .and_then(|labels| labels.get(LABEL_SANDBOX_ID))
+            .is_some_and(|id| running_workloads.contains(id))
 }
 
 fn summary_container_target(summary: &ContainerSummary) -> Option<String> {

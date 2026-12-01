@@ -1263,8 +1263,9 @@ The compute backend can become ready before the sandbox supervisor connects to
 the gateway. During this interval, the sandbox remains in `Provisioning` and
 reports a `Ready=False` condition with the reason `SupervisorNotConnected`.
 After a gateway restart, an existing sandbox can return to `Provisioning`
-temporarily while its supervisor reconnects. Wait for the phase to return to
-`Ready` before you connect to the sandbox or execute commands.
+temporarily while its supervisor reconnects. On the Docker and Podman drivers,
+processes running in the sandbox keep running through the restart. Wait for
+the phase to return to `Ready` before you connect to the sandbox or execute commands.
 
 The gateway records a successful canonical main-process exit as `Ready=False`
 with reason `MainProcessCompleted`. Nonzero and signal-normalized results use

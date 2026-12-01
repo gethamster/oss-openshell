@@ -344,6 +344,12 @@ image_preparation_timeout_seconds = 1800
 # Admission repair window in seconds; existing deadlines are preserved.
 provisioning_repair_window_seconds = 300
 
+# Docker and Podman sandboxes keep running when the gateway stops, and their
+# supervisors reconnect to the next gateway. Set true to stop them on shutdown
+# and start them again when the gateway starts; their files are kept, their
+# processes are not. VM sandboxes always stop with the gateway.
+stop_sandboxes_on_shutdown = false
+
 # Request-ID admissions one caller identity can hold, 1 through 1000000, and the
 # seconds a successful request ID stays replayable, 60 through 604800. Every
 # replica sharing the database must use the same values.

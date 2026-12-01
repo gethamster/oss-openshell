@@ -213,7 +213,10 @@ workload, and stops the workload container without removing it. Docker retains
 the workload writable layer and attached
 volumes. Start stages a fresh sandbox bootstrap bundle, restarts that workload,
 and creates a new supervisor companion. A durably stopped sandbox stays stopped
-across gateway restarts.
+across gateway restarts. A running sandbox keeps running across a gateway
+or driver restart: the driver keeps its supervisor companion, which reconnects
+to the gateway, and watches it again instead of creating a new one. The
+workload accepts only the supervisor process it pinned at launch.
 
 Delete force-removes both containers, the driver-owned runtime volumes, and the
 host-private runtime descriptor. Missing or altered descriptor and channel resources
