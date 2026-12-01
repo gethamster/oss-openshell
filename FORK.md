@@ -54,7 +54,7 @@ commit records the full resolution. Decisions:
 | Gateway-internal secrets in the encrypted database store | Kept, rewritten | Upstream moved credential storage into `openshell-credential-issuer` with typed secret owners. The fork now routes sandbox and supervisor-instance owners to the database store inside the issuer, instead of a separate gateway API. |
 | Cursor credential renewal, refresh backoff | Kept, moved | Upstream moved refresh minting into `openshell-credential-issuer`. Cursor is a built-in token minter there, and the backoff lives in the refresh engine. |
 | SQLite writer queue and busy timeout | Kept | Wired into upstream's retrying database connect at startup. |
-| Release contents | Changed | Upstream now runs the Docker compute driver as a separate `openshell-driver-docker` program that the gateway finds next to itself. A gateway without it stops at startup on Docker installs, so the release ships it with the CLI and gateway. |
+| Release contents | Changed | Upstream now runs the Docker and Podman compute drivers as separate programs (`openshell-driver-docker`, `openshell-driver-podman`) that the gateway finds next to itself. A gateway without them stops at startup on Docker installs (local stacks, Mac) and Podman installs (Standalone's standard gateway), so the release ships both with the CLI and gateway. Kubernetes stays inside the gateway, and the Kata driver is reached over its own socket. |
 | Everything else in the table above | Kept | No upstream equivalent. |
 
 ## Keeping in sync
