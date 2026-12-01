@@ -18,7 +18,7 @@ spec.loader.exec_module(recipe)
 
 class VersionTests(unittest.TestCase):
     def test_stamp_preserves_external_pins_and_is_idempotent(self):
-        with tempfile.TemporaryDirectory() as temporary, patch.dict(os.environ, OPENSHELL_VERSION='0.1.6-system.3'):
+        with tempfile.TemporaryDirectory() as temporary, patch.dict(os.environ, OPENSHELL_VERSION='0.1.11-system.3'):
             before = Path.cwd()
             try:
                 os.chdir(temporary)
@@ -32,7 +32,8 @@ class VersionTests(unittest.TestCase):
                 recipe.prepare()
                 self.assertEqual(Path('Cargo.lock').read_bytes(), once)
                 self.assertIn(external.encode(), once)
-                self.assertIn(b'version = "0.1.6-system.3"', once)
+                self.assertIn(b'version = "0.1.11-system.3"', once)
+                self.assertEqual(os.environ['OPENSHELL_IMAGE_TAG'], '0.1.11')
             finally:
                 os.chdir(before)
 

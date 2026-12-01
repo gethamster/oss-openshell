@@ -120,6 +120,7 @@ async fn refresh_without_an_answer_decides_from_recent_keys() {
 #[tokio::test]
 async fn refresh_that_times_out_decides_from_recent_keys() {
     let server = MockServer::start().await;
+    openshell_crypto::tls::ensure_default_provider();
     // Only the refresh uses the short timeout; the first load has the usual one.
     let http = Client::builder()
         .timeout(Duration::from_millis(250))

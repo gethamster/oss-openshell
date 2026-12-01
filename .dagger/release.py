@@ -30,7 +30,9 @@ def target_pair():
 
 def prepare():
     version = os.environ.get('OPENSHELL_VERSION', '')
-    if not re.fullmatch(r'0\.1\.6-system\.[1-9][0-9]*', version):
+    # A System release is named after the upstream version it is based on.
+    base = re.fullmatch(r'(0\.1\.(?:0|[1-9][0-9]*))-system\.[1-9][0-9]*', version)
+    if not base:
         raise ValueError('Select an exact System federation release version')
     manifest = Path('Cargo.toml')
     text = manifest.read_text()
@@ -57,7 +59,10 @@ def prepare():
                 raise ValueError('Workspace lock version differs from release input')
             blocks[index] = re.sub(r'(?m)^version = ".*"$', 'version = "' + version + '"', block, count=1)
     lock.write_text('[[package]]'.join(blocks))
-    os.environ.update(GIT_DIR='/nonexistent', OPENSHELL_IMAGE_TAG='0.1.6')
+    # The compiled default supervisor image tag follows the upstream base unless
+    # the release names one explicitly.
+    image_tag = os.environ.get('OPENSHELL_SUPERVISOR_IMAGE_TAG') or base.group(1)
+    os.environ.update(GIT_DIR='/nonexistent', OPENSHELL_IMAGE_TAG=image_tag)
     return version
 
 
@@ -79,8 +84,11 @@ def test(gateway):
 def build(version, cli, gateway):
     output = Path('dist-native')
     output.mkdir(exist_ok=True)
+    # The gateway starts the Docker compute driver as a separate program found
+    # next to it, so a release ships the driver with the gateway.
     for package, binary, target in [('openshell-cli', 'openshell', cli),
-                                    ('openshell-gateway', 'openshell-gateway', gateway)]:
+                                    ('openshell-gateway', 'openshell-gateway', gateway),
+                                    ('openshell-driver-docker', 'openshell-driver-docker', gateway)]:
         run(['cargo', 'auditable', 'build', '--locked', '--release', '--target', target,
              '--package', package, '--bin', binary])
         path = Path(os.environ.get('CARGO_TARGET_DIR', 'target')) / target / 'release' / binary

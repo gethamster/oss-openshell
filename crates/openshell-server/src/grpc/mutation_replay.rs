@@ -4,15 +4,11 @@
 //! Explicitly opted-in unary mutations. This is an admission fence, not a lease:
 //! an owner that cannot persist an outcome leaves an unresolved claim forever.
 //! Each adapter explicitly approves its authorization and replay representation.
-//!
-//! Only unresolved claims count toward the per-caller limit. Resolved claims
-//! stay replayable for [`REPLAY_TTL_MS`]; a background reaper then deletes them.
 
 #![allow(clippy::result_large_err)]
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, LazyLock};
-use std::time::Duration;
 
 use hmac::{Hmac, Mac};
 use openshell_core::proto::{
@@ -38,23 +34,14 @@ use crate::auth::workspace_authz::{
     MinWorkspaceRole, authorize_workspace, require_platform_admin, selected_workspace_name,
 };
 use crate::persistence::{
-    ObjectCursor, ObjectType, PersistenceError, SetResourceVersion, Store, WriteCondition,
-    current_time_ms,
+    ObjectType, PersistenceError, SetResourceVersion, Store, WriteCondition, current_time_ms,
 };
 
-const OBJECT_TYPE: &str = "mutation_admission_v1";
-const REPLAY_TTL_MS: i64 = 24 * 60 * 60 * 1000;
-/// Upper bound on unresolved (in-flight or uncertain) claims per caller.
-const MAX_ADMISSIONS_PER_CALLER: u32 = 1000;
-/// Unresolved claims carry this label; completion clears it. The per-caller
-/// limit counts only labeled rows, so resolved history never refuses work.
-const UNRESOLVED_LABEL: (&str, &str) = ("openshell.io/admission-state", "unresolved");
-const UNRESOLVED_LABELS: &str = r#"{"openshell.io/admission-state":"unresolved"}"#;
-/// How often the reaper deletes resolved claims past their replay TTL.
-pub const REAPER_INTERVAL: Duration = Duration::from_mins(10);
-const REAPER_PAGE_SIZE: u32 = 500;
-/// Bound one sweep; the next sweep resumes where this one stopped.
-const REAPER_MAX_PAGES: usize = 20;
+/// Response header marking an answer served from a stored result.
+pub const REPLAYED_HEADER: &str = "openshell-replayed";
+
+const OBJECT_TYPE: &str = crate::persistence::MUTATION_ADMISSION_OBJECT_TYPE;
+const SWEEP_BATCH: u32 = 1000;
 // Bound work detached from request cancellation across all service instances.
 static EXECUTORS: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(64)));
 static DESCRIPTORS: LazyLock<DescriptorPool> = LazyLock::new(|| {
@@ -291,6 +278,12 @@ async fn execute_owned<M: Mutation>(
     protection: Option<Protection>,
     scope: Scope,
 ) -> Result<Response<M::Output>, Status> {
+    let range = openshell_core::config::MUTATION_ADMISSION_LIMIT_PER_CALLER_RANGE;
+    let limit = state
+        .config
+        .mutation_admission_limit_per_caller
+        .clamp(*range.start(), *range.end());
+    let window_ms = replay_window_ms(&state.config);
     let admission = Admission {
         format_version: 1,
         payload_hash,
@@ -314,15 +307,17 @@ async fn execute_owned<M: Mutation>(
             if previous.format_version != 1 {
                 return Err(replay_unavailable());
             }
-            if expired_outcome(&previous, current_time_ms()) {
-                match state
+            if (previous.success.is_some() || previous.provider_rejection.is_some())
+                && previous.completed_at_ms.is_some_and(|completed| {
+                    current_time_ms() >= completed.saturating_add(window_ms)
+                })
+            {
+                state
                     .store
-                    .delete_if(OBJECT_TYPE, &row.id, row.resource_version)
+                    .delete_mutation_admissions(std::slice::from_ref(&row.id))
                     .await
-                {
-                    Ok(_) | Err(PersistenceError::Conflict { .. }) => continue,
-                    Err(error) => return Err(storage_error(error)),
-                }
+                    .map_err(storage_error)?;
+                continue;
             }
             // A rotated/unavailable protection key must never turn the old ID
             // into a new admission, or report a misleading payload mismatch.
@@ -345,18 +340,17 @@ async fn execute_owned<M: Mutation>(
             }
             if let Some(rejection) = previous.provider_rejection {
                 let mut status = rejection.status();
-                status.metadata_mut().insert(
-                    "openshell-replayed",
-                    "true".parse().expect("static metadata"),
-                );
+                status
+                    .metadata_mut()
+                    .insert(REPLAYED_HEADER, "true".parse().expect("static metadata"));
                 return Err(status);
             }
             let success = previous.success.ok_or_else(uncertain)?;
-            let mut response = Response::new(M::restore(&state.store, success).await?);
-            response.metadata_mut().insert(
-                "openshell-replayed",
-                "true".parse().expect("static metadata"),
-            );
+            let output = M::restore(&state.store, success).await?;
+            let mut response = Response::new(output);
+            response
+                .metadata_mut()
+                .insert(REPLAYED_HEADER, "true".parse().expect("static metadata"));
             return Ok(response);
         }
         let payload = serde_json::to_vec(&admission)
@@ -366,22 +360,21 @@ async fn execute_owned<M: Mutation>(
         let claim_id = uuid::Uuid::new_v4().to_string();
         let write = state
             .store
-            .create_if_workspace_count_below(
-                OBJECT_TYPE,
-                &claim_id,
-                key,
-                bucket,
-                &payload,
-                Some(UNRESOLVED_LABELS),
-                u64::from(MAX_ADMISSIONS_PER_CALLER),
-                Some(UNRESOLVED_LABEL),
-            )
+            .create_mutation_admission(&claim_id, key, bucket, &payload, limit)
             .await;
         let version = match write {
             Ok(Some(write)) => write.resource_version,
             Ok(None) => {
+                // A failed reclaim, such as a Postgres deadlock with a concurrent
+                // sweep, is logged and leaves the caller at the limit.
+                if sweep_expired(&state.store, Some(bucket), window_ms)
+                    .await
+                    .unwrap_or(false)
+                {
+                    continue;
+                }
                 return Err(Status::resource_exhausted(
-                    "caller has reached the limit of unresolved mutation admissions; unresolved requests require reconciliation",
+                    "caller has reached the durable mutation admission limit; unresolved requests require reconciliation",
                 ));
             }
             Err(PersistenceError::UniqueViolation { .. } | PersistenceError::Conflict { .. }) => {
@@ -471,7 +464,6 @@ impl Completion {
         if payload.len() > 64 * 1024 {
             return Err(uncertain());
         }
-        // No labels: a resolved claim no longer counts toward the caller limit.
         self.store
             .put_if(
                 OBJECT_TYPE,
@@ -488,62 +480,81 @@ impl Completion {
     }
 }
 
-fn expired_outcome(admission: &Admission, now_ms: i64) -> bool {
-    admission.format_version == 1
-        && (admission.success.is_some() || admission.provider_rejection.is_some())
-        && admission
-            .completed_at_ms
-            .is_some_and(|completed| now_ms >= completed.saturating_add(REPLAY_TTL_MS))
+fn replay_window_ms(config: &openshell_core::Config) -> i64 {
+    let range = openshell_core::config::MUTATION_REPLAY_WINDOW_SECONDS_RANGE;
+    i64::from(
+        config
+            .mutation_replay_window_seconds
+            .clamp(*range.start(), *range.end()),
+    ) * 1000
 }
 
-/// Periodically delete resolved claims whose replay window has ended.
-/// Unresolved claims are never deleted: their effects are uncertain.
-pub fn spawn_admission_reaper(store: Arc<Store>, interval: Duration) {
-    tokio::spawn(async move {
-        let mut cursor = None;
-        loop {
-            tokio::time::sleep(interval).await;
-            match reap_expired_admissions(&store, cursor.take()).await {
-                Ok(next) => cursor = next,
-                Err(error) => tracing::warn!(%error, "mutation admission reaper sweep failed"),
-            }
-        }
-    });
-}
-
-/// Scan at most [`REAPER_MAX_PAGES`] pages in creation order. Return the
-/// cursor to resume from when the bound stopped the sweep early.
-async fn reap_expired_admissions(
+/// Delete expired successful admissions for one bucket, or all buckets, in
+/// bounded batches. Returns whether any admission was removed.
+async fn sweep_expired(
     store: &Store,
-    mut cursor: Option<ObjectCursor>,
-) -> Result<Option<ObjectCursor>, PersistenceError> {
-    let now_ms = current_time_ms();
-    let mut deleted = 0_u64;
-    for _ in 0..REAPER_MAX_PAGES {
+    bucket: Option<&str>,
+    window_ms: i64,
+) -> Result<bool, Status> {
+    let now = current_time_ms();
+    let mut removed = false;
+    loop {
         let rows = store
-            .list_by_type_after(OBJECT_TYPE, cursor.as_ref(), REAPER_PAGE_SIZE)
-            .await?;
-        let full_page = rows.len() == REAPER_PAGE_SIZE as usize;
-        cursor = rows.last().map(ObjectCursor::from);
+            .list_completed_mutation_admissions(bucket, now.saturating_sub(window_ms), SWEEP_BATCH)
+            .await
+            .map_err(storage_error)?;
+        let full_page = rows.len() == SWEEP_BATCH as usize;
+        // Completed admissions never change again, so deleting by ID is safe.
         let expired: Vec<String> = rows
             .into_iter()
             .filter(|row| {
-                serde_json::from_slice::<Admission>(&row.payload)
-                    .is_ok_and(|admission| expired_outcome(&admission, now_ms))
+                serde_json::from_slice::<Admission>(&row.payload).is_ok_and(|admission| {
+                    admission.format_version == 1
+                        && (admission.success.is_some() || admission.provider_rejection.is_some())
+                        && admission
+                            .completed_at_ms
+                            .is_some_and(|completed| now >= completed.saturating_add(window_ms))
+                })
             })
             .map(|row| row.id)
             .collect();
-        // A resolved claim is never written again, so deletion by id is safe.
-        deleted += store.delete_many(OBJECT_TYPE, &expired).await?;
+        if expired.is_empty() {
+            return Ok(removed);
+        }
+        removed |= store
+            .delete_mutation_admissions(&expired)
+            .await
+            .map_err(storage_error)?
+            > 0;
         if !full_page {
-            cursor = None;
-            break;
+            return Ok(removed);
         }
     }
-    if deleted > 0 {
-        tracing::info!(deleted, "mutation admission reaper sweep complete");
-    }
-    Ok(cursor)
+}
+
+/// Periodically delete expired successful admissions.
+pub fn spawn_expiry_sweeper(
+    state: Arc<ServerState>,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) {
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_mins(1));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                _ = shutdown.changed() => return,
+                _ = interval.tick() => {}
+            }
+            tokio::select! {
+                _ = shutdown.changed() => return,
+                result = sweep_expired(&state.store, None, replay_window_ms(&state.config)) => {
+                    if let Err(status) = result {
+                        tracing::warn!(%status, "mutation admission expiry sweep failed");
+                    }
+                }
+            }
+        }
+    });
 }
 
 fn validate_request_id(value: &str) -> Result<String, Status> {
@@ -663,16 +674,6 @@ fn replay_unavailable() -> Status {
 }
 
 fn storage_error(error: PersistenceError) -> Status {
-    if matches!(error, PersistenceError::Busy(_)) {
-        // The busy write did not run, and replay makes a retry with the same
-        // request_id safe whatever this call stored before it.
-        tracing::warn!(%error, "mutation admission storage was busy");
-        return rpc_error::unavailable(
-            "DATABASE_BUSY",
-            "mutation admission found the database busy; retry with the same request_id",
-            Duration::from_secs(1),
-        );
-    }
     tracing::warn!(%error, "mutation admission storage failed");
     Status::internal("mutation admission storage failed")
 }

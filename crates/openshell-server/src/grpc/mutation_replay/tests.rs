@@ -7,9 +7,9 @@ use crate::grpc::test_support::{authed_request, test_server_state};
 use openshell_core::proto::datamodel::v1::ObjectMeta;
 use openshell_core::proto::open_shell_server::OpenShell;
 use openshell_core::proto::{
-    CreateSandboxRequest, SandboxServiceExposure, SandboxSpec, SandboxWorkloadConfig,
-    SandboxWorkloadTemplate, SandboxWorkloadTemplateSpec, ServiceAuthorizationMode,
-    WorkspaceMember, WorkspaceRole,
+    CreateSandboxRequest, ExposeServiceRequest, SandboxServiceExposure, SandboxSpec,
+    SandboxWorkloadConfig, SandboxWorkloadTemplate, SandboxWorkloadTemplateSpec,
+    ServiceAuthorizationMode, WorkspaceMember, WorkspaceRole,
 };
 use openshell_core::rpc_error::StatusExt;
 use std::collections::HashMap;
@@ -91,6 +91,225 @@ fn canonical_payload_ignores_map_order_and_id_but_preserves_presence() {
     let absent = fingerprint(&template).unwrap();
     template.template = Some(SandboxWorkloadTemplate::default());
     assert_ne!(absent, fingerprint(&template).unwrap());
+}
+
+async fn url_replay_state() -> (Arc<ServerState>, tempfile::TempDir) {
+    let directory = tempfile::tempdir().unwrap();
+    let key = directory.path().join("private-key");
+    std::fs::write(&key, b"test-only stable private fingerprint material").unwrap();
+    let mut state = test_server_state().await;
+    let config = &mut Arc::get_mut(&mut state).unwrap().config;
+    config.gateway_jwt = Some(openshell_core::config::GatewayJwtConfig {
+        signing_key_path: key,
+        public_key_path: directory.path().join("public"),
+        kid_path: directory.path().join("kid"),
+        gateway_id: "test".into(),
+        ttl_secs: None,
+    });
+    (state, directory)
+}
+
+#[tokio::test]
+async fn create_url_maps_follow_independent_routing_flags_and_replays_keep_recorded_urls() {
+    for gateway_enabled in [false, true] {
+        for application_enabled in [false, true] {
+            let (mut state, _directory) = url_replay_state().await;
+            let config = &mut Arc::get_mut(&mut state).unwrap().config;
+            config.service_routing.enabled = gateway_enabled;
+            config.supervisor_app_listener = openshell_core::app_listener::AppListenerConfig {
+                enabled: application_enabled,
+                base_url: application_enabled.then(|| "https://services.example.com:10443".into()),
+                ..Default::default()
+            };
+            let request = CreateSandboxRequest {
+                name: "routing-matrix".into(),
+                spec: Some(SandboxSpec::default()),
+                workspace_scope: Some(openshell_core::proto::workspace_selector("default")),
+                service_exposures: ["", "web"]
+                    .into_iter()
+                    .map(|service| SandboxServiceExposure {
+                        service: service.into(),
+                        target_port: 8080,
+                        ..Default::default()
+                    })
+                    .collect(),
+                request_id: uuid::Uuid::new_v4().to_string(),
+                ..Default::default()
+            };
+            let original = run(&state, authed_request(request.clone()))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(
+                original.gateway_service_urls.len(),
+                if gateway_enabled { 2 } else { 0 }
+            );
+            assert_eq!(
+                original.application_service_urls.len(),
+                if application_enabled { 2 } else { 0 }
+            );
+            for service in ["", "web"] {
+                if application_enabled {
+                    assert_eq!(
+                        original.service_urls[service],
+                        original.application_service_urls[service]
+                    );
+                } else if gateway_enabled {
+                    assert_eq!(
+                        original.service_urls[service],
+                        original.gateway_service_urls[service]
+                    );
+                } else {
+                    assert!(original.service_urls[service].is_empty());
+                }
+            }
+            let config = &mut Arc::get_mut(&mut state).unwrap().config;
+            config.service_routing.enabled = !gateway_enabled;
+            config.supervisor_app_listener.enabled = !application_enabled;
+            config.supervisor_app_listener.base_url =
+                (!application_enabled).then(|| "https://services.example.com:10443".into());
+            let replay = run(&state, authed_request(request)).await.unwrap();
+            assert_eq!(replay.metadata().get("openshell-replayed").unwrap(), "true");
+            assert_eq!(replay.get_ref().service_urls, original.service_urls);
+            assert_eq!(
+                replay.get_ref().gateway_service_urls,
+                original.gateway_service_urls
+            );
+            assert_eq!(
+                replay.get_ref().application_service_urls,
+                original.application_service_urls
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn create_replay_preserves_all_recorded_urls_when_origins_change() {
+    let (mut state, _directory) = url_replay_state().await;
+    let request = CreateSandboxRequest {
+        name: "origin-replay".into(),
+        spec: Some(SandboxSpec::default()),
+        workspace_scope: Some(openshell_core::proto::workspace_selector("default")),
+        service_exposures: ["", "web"]
+            .into_iter()
+            .map(|service| SandboxServiceExposure {
+                service: service.into(),
+                target_port: 8080,
+                ..Default::default()
+            })
+            .collect(),
+        request_id: uuid::Uuid::new_v4().to_string(),
+        ..Default::default()
+    };
+    let original = run(&state, authed_request(request.clone()))
+        .await
+        .unwrap()
+        .into_inner();
+    let config = &mut Arc::get_mut(&mut state).unwrap().config;
+    config.service_routing.base_domains = vec!["gateway.example.com".into()];
+    config.bind_address.set_port(12443);
+    config.supervisor_app_listener = openshell_core::app_listener::AppListenerConfig {
+        enabled: true,
+        port: 9443,
+        base_url: Some("https://services.example.com:10443".into()),
+    };
+    let replay = run(&state, authed_request(request)).await.unwrap();
+    assert_eq!(replay.metadata().get("openshell-replayed").unwrap(), "true");
+    assert_eq!(
+        original.sandbox.as_ref().unwrap().metadata,
+        replay.get_ref().sandbox.as_ref().unwrap().metadata
+    );
+    assert_eq!(replay.get_ref().service_urls, original.service_urls);
+    assert_eq!(
+        replay.get_ref().application_service_urls,
+        original.application_service_urls
+    );
+    assert_eq!(
+        replay.get_ref().gateway_service_urls,
+        original.gateway_service_urls
+    );
+}
+
+#[tokio::test]
+async fn expose_replay_preserves_recorded_url_when_origins_change_or_are_disabled() {
+    let (mut state, _directory) = url_replay_state().await;
+    Arc::get_mut(&mut state)
+        .unwrap()
+        .config
+        .supervisor_app_listener = openshell_core::app_listener::AppListenerConfig {
+        enabled: true,
+        port: 9443,
+        base_url: Some("https://old.example.com:10443".into()),
+    };
+    run(
+        &state,
+        authed_request(CreateSandboxRequest {
+            name: "expose-replay".into(),
+            spec: Some(SandboxSpec::default()),
+            workspace_scope: Some(openshell_core::proto::workspace_selector("default")),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let request = ExposeServiceRequest {
+        sandbox: "expose-replay".into(),
+        name: "web".into(),
+        workspace_scope: Some(openshell_core::proto::workspace_selector("default")),
+        target_port: 8080,
+        request_id: uuid::Uuid::new_v4().to_string(),
+        ..Default::default()
+    };
+    let original = run(&state, authed_request(request.clone()))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        original.url,
+        "https://default--expose-replay--web.old.example.com:10443/"
+    );
+    let config = &mut Arc::get_mut(&mut state).unwrap().config;
+    config.service_routing.base_domains = vec!["gateway.example.com".into()];
+    config.bind_address.set_port(12443);
+    config.supervisor_app_listener.base_url = Some("https://new.example.com:11443".into());
+    let replay = run(&state, authed_request(request.clone())).await.unwrap();
+    assert_eq!(replay.metadata().get("openshell-replayed").unwrap(), "true");
+    assert_eq!(replay.get_ref(), &original);
+    let current = super::super::service::handle_get_service(
+        &state,
+        authed_request(openshell_core::proto::GetServiceRequest {
+            sandbox: "expose-replay".into(),
+            name: "web".into(),
+            workspace_scope: Some(openshell_core::proto::workspace_selector("default")),
+        }),
+    )
+    .await
+    .unwrap()
+    .into_inner();
+    assert_eq!(
+        current.url,
+        "https://default--expose-replay--web.new.example.com:11443/"
+    );
+    assert_eq!(current.url, current.application_url);
+    let config = &mut Arc::get_mut(&mut state).unwrap().config;
+    config.supervisor_app_listener.enabled = false;
+    config.supervisor_app_listener.base_url = None;
+    let without_application = run(&state, authed_request(request.clone())).await.unwrap();
+    assert_eq!(
+        without_application
+            .metadata()
+            .get("openshell-replayed")
+            .unwrap(),
+        "true"
+    );
+    assert_eq!(without_application.get_ref(), &original);
+    Arc::get_mut(&mut state)
+        .unwrap()
+        .config
+        .service_routing
+        .enabled = false;
+    let without_either_path = run(&state, authed_request(request)).await.unwrap();
+    assert_eq!(without_either_path.get_ref(), &original);
 }
 
 #[tokio::test]
@@ -228,8 +447,6 @@ async fn exercise_backend(url: &str) {
         "REQUEST_REPLAY_UNAVAILABLE"
     );
     exercise_expiry_and_uncertainty(&restarted).await;
-    exercise_reaper(&restarted).await;
-    exercise_counted_label(&restarted.store).await;
     ordinary::tests::exercise_protected_backend(url).await;
 }
 
@@ -419,7 +636,7 @@ async fn exercise_expiry_and_uncertainty(state: &Arc<ServerState>) {
         })
         .unwrap();
     let mut expired: Admission = serde_json::from_slice(&row.payload).unwrap();
-    expired.completed_at_ms = Some(current_time_ms() - REPLAY_TTL_MS);
+    expired.completed_at_ms = Some(current_time_ms() - replay_window_ms(&state.config));
     state
         .store
         .put_if(
@@ -486,14 +703,10 @@ async fn exercise_expiry_and_uncertainty(state: &Arc<ServerState>) {
         reason(&run(state, authed_request(req)).await.unwrap_err()),
         "REQUEST_OUTCOME_UNCERTAIN"
     );
-    reap_expired_admissions(&state.store, None).await.unwrap();
     assert!(
-        state
-            .store
-            .get(OBJECT_TYPE, &pending.id)
+        !sweep_expired(&state.store, None, replay_window_ms(&state.config))
             .await
             .unwrap()
-            .is_some()
     );
 }
 
@@ -742,51 +955,14 @@ async fn cancellation_keeps_owned_work_and_duplicate_cannot_take_over() {
     assert_eq!(control.calls.load(Ordering::SeqCst), 1);
 }
 
-fn admission(success: Option<Success>, completed_at_ms: Option<i64>) -> Vec<u8> {
-    serde_json::to_vec(&Admission {
-        protection: None,
-        format_version: 1,
-        payload_hash: "unused".into(),
-        workspace_id: None,
-        target_id: None,
-        success,
-        provider_rejection: None,
-        completed_at_ms,
-    })
-    .unwrap()
-}
-
-/// Insert `count` admission rows directly into a caller bucket.
-async fn insert_admissions(
-    store: &Store,
-    bucket: &str,
-    prefix: &str,
-    count: u32,
-    payload: &[u8],
-    labels: Option<&str>,
-) {
-    for i in 0..count {
-        let id = format!("{prefix}-{i}");
-        store
-            .create_if_workspace_count_below(
-                OBJECT_TYPE,
-                &id,
-                &id,
-                bucket,
-                payload,
-                labels,
-                u64::MAX,
-                None,
-            )
-            .await
-            .unwrap()
-            .unwrap();
-    }
-}
-
 #[tokio::test]
-async fn limit_counts_only_unresolved_admissions() {
+async fn quota_fails_closed_but_replays_and_expired_success_cleanup_still_work() {
     let state = test_server_state().await;
+    let limit = state.config.mutation_admission_limit_per_caller;
+    assert_eq!(
+        limit,
+        openshell_core::config::DEFAULT_MUTATION_ADMISSION_LIMIT_PER_CALLER
+    );
     let req = create("quota-replay");
     run(&state, authed_request(req.clone())).await.unwrap();
     let original = state
@@ -795,43 +971,35 @@ async fn limit_counts_only_unresolved_admissions() {
         .await
         .unwrap()
         .remove(0);
-    let bucket = original.workspace.clone();
-    assert!(
-        !original
-            .labels
-            .unwrap_or_default()
-            .contains(UNRESOLVED_LABEL.1),
-        "completion clears the unresolved label"
+    let pending = Admission {
+        protection: None,
+        format_version: 1,
+        payload_hash: "unused".into(),
+        workspace_id: None,
+        target_id: None,
+        success: None,
+        provider_rejection: None,
+        completed_at_ms: None,
+    };
+    let payload = serde_json::to_vec(&pending).unwrap();
+    for i in 1..limit - 1 {
+        let id = format!("quota-{i}");
+        state
+            .store
+            .create_mutation_admission(&id, &id, &original.workspace, &payload, limit)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    let (left, right) = tokio::join!(
+        run(&state, authed_request(create("quota-race-a"))),
+        run(&state, authed_request(create("quota-race-b")))
     );
-
-    // More resolved admissions than the limit never refuse new work.
-    let resolved = admission(
-        Some(Success::Deletion { outcome: 0 }),
-        Some(current_time_ms()),
+    assert_eq!(usize::from(left.is_ok()) + usize::from(right.is_ok()), 1);
+    assert_eq!(
+        left.err().or_else(|| right.err()).unwrap().code(),
+        Code::ResourceExhausted
     );
-    insert_admissions(
-        &state.store,
-        &bucket,
-        "resolved",
-        MAX_ADMISSIONS_PER_CALLER,
-        &resolved,
-        None,
-    )
-    .await;
-    run(&state, authed_request(create("after-resolved")))
-        .await
-        .unwrap();
-
-    // The limit still refuses work when unresolved admissions reach it.
-    insert_admissions(
-        &state.store,
-        &bucket,
-        "unresolved",
-        MAX_ADMISSIONS_PER_CALLER,
-        &admission(None, None),
-        Some(UNRESOLVED_LABELS),
-    )
-    .await;
     let new_req = create("quota-new");
     assert_eq!(
         run(&state, authed_request(new_req.clone()))
@@ -848,37 +1016,47 @@ async fn limit_counts_only_unresolved_admissions() {
             .unwrap()
             .is_none()
     );
-    // Replay of a resolved admission does not need a new claim.
-    let replay = run(&state, authed_request(req)).await.unwrap();
-    assert_eq!(replay.metadata().get("openshell-replayed").unwrap(), "true");
-
-    // One reconciled claim frees one slot.
+    run(&state, authed_request(req)).await.unwrap();
+    let mut expired: Admission = serde_json::from_slice(&original.payload).unwrap();
+    expired.completed_at_ms = Some(0);
+    state
+        .store
+        .put_if(
+            OBJECT_TYPE,
+            &original.id,
+            &original.name,
+            &original.workspace,
+            &serde_json::to_vec(&expired).unwrap(),
+            None,
+            WriteCondition::MatchResourceVersion(original.resource_version),
+        )
+        .await
+        .unwrap();
+    state.store.backdate(&original.id, 0).await.unwrap();
+    run(&state, authed_request(new_req)).await.unwrap();
+    assert_eq!(
+        state
+            .store
+            .count_in_workspace(OBJECT_TYPE, &original.workspace)
+            .await
+            .unwrap(),
+        u64::from(limit)
+    );
     assert!(
         state
             .store
-            .delete(OBJECT_TYPE, "unresolved-0")
+            .get(OBJECT_TYPE, "quota-1")
             .await
             .unwrap()
+            .is_some()
     );
-    run(&state, authed_request(new_req)).await.unwrap();
 }
 
-#[tokio::test]
-async fn reaper_deletes_only_expired_resolved_admissions() {
-    let state = test_server_state().await;
-    exercise_reaper(&state).await;
-}
-
-async fn exercise_reaper(state: &Arc<ServerState>) {
-    let fresh = create(&format!(
-        "reaper-{}",
-        &uuid::Uuid::new_v4().simple().to_string()[..8]
-    ));
-    run(state, authed_request(fresh.clone())).await.unwrap();
-    let fresh_hash = fingerprint(&fresh).unwrap();
-    let fresh_row = state
+async fn age_success(state: &Arc<ServerState>, req: &CreateWorkspaceRequest, age_ms: i64) {
+    let hash = fingerprint(req).unwrap();
+    let row = state
         .store
-        .list_by_type_after(OBJECT_TYPE, None, 1000)
+        .list_by_type_after(OBJECT_TYPE, None, 100)
         .await
         .unwrap()
         .into_iter()
@@ -886,89 +1064,275 @@ async fn exercise_reaper(state: &Arc<ServerState>) {
             serde_json::from_slice::<Admission>(&row.payload)
                 .unwrap()
                 .payload_hash
-                == fresh_hash
+                == hash
         })
         .unwrap();
-    let bucket = fresh_row.workspace.clone();
-    let prefix = uuid::Uuid::new_v4().simple().to_string();
-    let expired = admission(Some(Success::Deletion { outcome: 0 }), Some(0));
-    let stale_pending = admission(None, Some(0));
-    insert_admissions(
-        &state.store,
-        &bucket,
-        &format!("{prefix}-expired"),
-        3,
-        &expired,
-        None,
-    )
-    .await;
-    insert_admissions(
-        &state.store,
-        &bucket,
-        &format!("{prefix}-pending"),
-        2,
-        &stale_pending,
-        Some(UNRESOLVED_LABELS),
-    )
-    .await;
+    let mut admission: Admission = serde_json::from_slice(&row.payload).unwrap();
+    assert!(admission.success.is_some());
+    admission.completed_at_ms = Some(current_time_ms() - age_ms);
+    state
+        .store
+        .put_if(
+            OBJECT_TYPE,
+            &row.id,
+            &row.name,
+            &row.workspace,
+            &serde_json::to_vec(&admission).unwrap(),
+            None,
+            WriteCondition::MatchResourceVersion(row.resource_version),
+        )
+        .await
+        .unwrap();
+    state
+        .store
+        .backdate(&row.id, current_time_ms() - age_ms)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn expiry_sweeper_removes_only_expired_successes() {
+    let state = test_server_state().await;
+    let window_ms = replay_window_ms(&state.config);
+    let expired = create("sweep-expired");
+    let fresh = create("sweep-fresh");
+    run(&state, authed_request(expired.clone())).await.unwrap();
+    run(&state, authed_request(fresh.clone())).await.unwrap();
+    let bucket = state
+        .store
+        .list_by_type_after(OBJECT_TYPE, None, 1)
+        .await
+        .unwrap()
+        .remove(0)
+        .workspace;
+    let pending = Admission {
+        protection: None,
+        format_version: 1,
+        payload_hash: "unused".into(),
+        workspace_id: None,
+        target_id: None,
+        success: None,
+        provider_rejection: None,
+        completed_at_ms: None,
+    };
+    state
+        .store
+        .create_mutation_admission(
+            "sweep-pending",
+            "sweep-pending",
+            &bucket,
+            &serde_json::to_vec(&pending).unwrap(),
+            state.config.mutation_admission_limit_per_caller,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    state.store.backdate("sweep-pending", 0).await.unwrap();
+    age_success(&state, &expired, window_ms + 1).await;
 
     assert!(
-        reap_expired_admissions(&state.store, None)
+        !sweep_expired(&state.store, Some("_mutation/other"), window_ms)
             .await
             .unwrap()
-            .is_none()
     );
-
-    for i in 0..3 {
-        let id = format!("{prefix}-expired-{i}");
-        assert!(state.store.get(OBJECT_TYPE, &id).await.unwrap().is_none());
-    }
-    for i in 0..2 {
-        let id = format!("{prefix}-pending-{i}");
-        assert!(state.store.get(OBJECT_TYPE, &id).await.unwrap().is_some());
-    }
+    assert!(sweep_expired(&state.store, None, window_ms).await.unwrap());
+    assert!(!sweep_expired(&state.store, None, window_ms).await.unwrap());
+    assert_eq!(
+        state
+            .store
+            .count_in_workspace(OBJECT_TYPE, &bucket)
+            .await
+            .unwrap(),
+        2
+    );
+    let replay = run(&state, authed_request(fresh)).await.unwrap();
+    assert_eq!(replay.metadata().get("openshell-replayed").unwrap(), "true");
     assert!(
         state
             .store
-            .get(OBJECT_TYPE, &fresh_row.id)
+            .get(OBJECT_TYPE, "sweep-pending")
             .await
             .unwrap()
             .is_some()
     );
-    let replay = run(state, authed_request(fresh)).await.unwrap();
-    assert_eq!(replay.metadata().get("openshell-replayed").unwrap(), "true");
 }
 
-/// The store counts only rows that carry the counted label.
-async fn exercise_counted_label(store: &Store) {
-    let bucket = format!("_mutation/{}", uuid::Uuid::new_v4().simple());
-    let create = |id: String, labels: Option<&'static str>| {
-        let bucket = bucket.clone();
+#[tokio::test]
+async fn full_counters_recount_after_admission_deletions_or_a_minute() {
+    let mut state = test_server_state().await;
+    Arc::get_mut(&mut state)
+        .unwrap()
+        .config
+        .mutation_admission_limit_per_caller = 2;
+    let exhausted = |name: &'static str| {
+        let state = state.clone();
         async move {
-            store
-                .create_if_workspace_count_below(
-                    OBJECT_TYPE,
-                    &id,
-                    &id,
-                    &bucket,
-                    b"{}",
-                    labels,
-                    2,
-                    Some(UNRESOLVED_LABEL),
-                )
+            run(&state, authed_request(create(name)))
                 .await
-                .unwrap()
+                .unwrap_err()
+                .code()
+                == Code::ResourceExhausted
         }
     };
-    let id = || uuid::Uuid::new_v4().to_string();
-    for _ in 0..3 {
-        assert!(create(id(), None).await.is_some());
+    run(&state, authed_request(create("counter-a")))
+        .await
+        .unwrap();
+    run(&state, authed_request(create("counter-b")))
+        .await
+        .unwrap();
+    assert!(exhausted("counter-c").await);
+    let rows = state
+        .store
+        .list_by_type_after(OBJECT_TYPE, None, 2)
+        .await
+        .unwrap();
+
+    // A deletion outside the admission store, as by an older gateway, leaves the
+    // counter unmarked, so rejections read only the counter until it is stale.
+    assert!(state.store.delete(OBJECT_TYPE, &rows[0].id).await.unwrap());
+    assert!(exhausted("counter-d").await);
+    let counter = state
+        .store
+        .list_by_type_after("mutation_admission_count_v1", None, 1)
+        .await
+        .unwrap()
+        .remove(0);
+    state
+        .store
+        .backdate(&counter.id, current_time_ms() - 60_000)
+        .await
+        .unwrap();
+    run(&state, authed_request(create("counter-e")))
+        .await
+        .unwrap();
+    assert!(exhausted("counter-f").await);
+
+    assert_eq!(
+        state
+            .store
+            .delete_mutation_admissions(std::slice::from_ref(&rows[1].id))
+            .await
+            .unwrap(),
+        1
+    );
+    run(&state, authed_request(create("counter-g")))
+        .await
+        .unwrap();
+    assert!(exhausted("counter-h").await);
+}
+
+#[tokio::test]
+async fn expiry_sweep_continues_past_a_full_batch() {
+    let state = test_server_state().await;
+    let expired = Admission {
+        protection: None,
+        format_version: 1,
+        payload_hash: "unused".into(),
+        workspace_id: None,
+        target_id: None,
+        success: Some(Success::StreamTerminal),
+        provider_rejection: None,
+        completed_at_ms: Some(0),
+    };
+    let payload = serde_json::to_vec(&expired).unwrap();
+    let bucket = "_mutation/sweep-page";
+    for i in 0..=SWEEP_BATCH {
+        let id = format!("sweep-page-{i}");
+        let write = state
+            .store
+            .create_mutation_admission(&id, &id, bucket, &payload, 2 * SWEEP_BATCH)
+            .await
+            .unwrap()
+            .unwrap();
+        state
+            .store
+            .put_if(
+                OBJECT_TYPE,
+                &id,
+                &id,
+                bucket,
+                &payload,
+                None,
+                WriteCondition::MatchResourceVersion(write.resource_version),
+            )
+            .await
+            .unwrap();
+        state.store.backdate(&id, 0).await.unwrap();
     }
-    assert!(create(id(), Some(r#"{"other":"label"}"#)).await.is_some());
-    assert!(create(id(), Some(UNRESOLVED_LABELS)).await.is_some());
-    assert!(create(id(), Some(UNRESOLVED_LABELS)).await.is_some());
-    assert!(create(id(), Some(UNRESOLVED_LABELS)).await.is_none());
-    assert!(create(id(), None).await.is_none());
+
+    assert!(
+        sweep_expired(&state.store, None, replay_window_ms(&state.config))
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        state
+            .store
+            .count_in_workspace(OBJECT_TYPE, bucket)
+            .await
+            .unwrap(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn configured_limit_and_replay_window_govern_admission() {
+    let mut state = test_server_state().await;
+    {
+        let config = &mut Arc::get_mut(&mut state).unwrap().config;
+        config.mutation_admission_limit_per_caller = 2;
+        config.mutation_replay_window_seconds = 60;
+    }
+    let first = create("configured-first");
+    run(&state, authed_request(first.clone())).await.unwrap();
+    run(&state, authed_request(create("configured-second")))
+        .await
+        .unwrap();
+    let third = create("configured-third");
+    assert_eq!(
+        run(&state, authed_request(third.clone()))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::ResourceExhausted
+    );
+
+    age_success(&state, &first, 30_000).await;
+    let replay = run(&state, authed_request(first.clone())).await.unwrap();
+    assert_eq!(replay.metadata().get("openshell-replayed").unwrap(), "true");
+    assert_eq!(
+        run(&state, authed_request(third.clone()))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::ResourceExhausted
+    );
+
+    age_success(&state, &first, 60_000).await;
+    run(&state, authed_request(third.clone())).await.unwrap();
+    let bucket = state
+        .store
+        .list_by_type_after(OBJECT_TYPE, None, 1)
+        .await
+        .unwrap()
+        .remove(0)
+        .workspace;
+    assert_eq!(
+        state
+            .store
+            .count_in_workspace(OBJECT_TYPE, &bucket)
+            .await
+            .unwrap(),
+        2
+    );
+    assert!(
+        state
+            .store
+            .get_message_by_name::<Workspace>("", &third.name)
+            .await
+            .unwrap()
+            .is_some()
+    );
 }
 
 #[tokio::test]
@@ -1092,9 +1456,10 @@ async fn unrelated_oidc_configuration_does_not_reset_mtls_admission_identity() {
     };
     state.store.put_message(&template).await.unwrap();
     Arc::get_mut(&mut state).unwrap().config.oidc = Some(openshell_core::OidcConfig {
+        issuer: "https://new.example.com".into(),
         federation_registry_url: None,
         issuer_transport_origin: None,
-        issuer: "https://new.example.com".into(),
+        ca_bundle: None,
         dangerously_allow_insecure_http: false,
         jwks_allowed_origins: Vec::new(),
         audience: "openshell-cli".into(),

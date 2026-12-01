@@ -29,7 +29,7 @@ async fn settling_runtime(driver: Arc<ControlledDriver>) -> ComputeRuntime {
 /// An Error sandbox whose start claim was never answered.
 async fn pending_sandbox(runtime: &ComputeRuntime, operation_id: &str) -> Sandbox {
     let mut sandbox = error_sandbox_record("orphan-id", "orphan", "StartFailed");
-    let mut operation = provisioning_deadline::new_record(openshell_core::time::now_ms());
+    let mut operation = provisioning_deadline::new_record(openshell_core::time::now_ms(), 300_000);
     operation.driver_operation_pending = true;
     operation.driver_operation_id = operation_id.into();
     operation.cleanup_completed_time = openshell_core::time::timestamp_from_millis(320_000).ok();
