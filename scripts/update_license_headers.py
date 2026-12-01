@@ -254,6 +254,7 @@ SPDX_MARKER = "SPDX-License-Identifier"
 SPDX_COPYRIGHT_RE = re.compile(
     r"SPDX-FileCopyrightText: Copyright \(c\) \d{4}(?:-\d{4})? "
     r"(?:NVIDIA CORPORATION & AFFILIATES\. All rights reserved\.|"
+    r"Wheel Go Fast Ltd\. \(Hamster\)|"
     r"Hamster(?:\. All rights reserved\.)?)(?:\s*\*/)?\s*$"
 )
 
