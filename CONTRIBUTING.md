@@ -1,14 +1,44 @@
-# Contributing to OpenShell
+# Contributing to OpenShell (Hamster fork)
 
-## Hamster OSS delivery
+Thanks for your interest. This repository is Hamster's fork of
+[OpenShell](https://github.com/ai-openshell/openshell); [FORK.md](FORK.md) says
+what is different here.
 
-For this Hamster OSS repository, Foundry is the canonical source and push
-destination. Use Foundry's accepted-main and Source review workflow. Do not push
-branches or tags to GitHub, open GitHub pull requests, or repair or synchronize
-GitHub mirrors unless the user explicitly requests that GitHub action. A GitHub
-`origin` or imported upstream workflow does not authorize GitHub writes.
+## Upstream first
 
-OpenShell is built agent-first. We use agents to design and implement systems, while humans manage product decisions and the project roadmap.
+- **A fix or feature that is not specific to Hamster belongs upstream.** Open it
+  in [ai-openshell/openshell](https://github.com/ai-openshell/openshell) and follow
+  [upstream's contributing guide](https://github.com/ai-openshell/openshell/blob/main/CONTRIBUTING.md).
+  We pick it up when we next sync.
+- **A change to one of this fork's own additions** (see [FORK.md](FORK.md)) is
+  welcome here. Open an issue first for anything larger than a small fix, so we
+  can agree on the approach.
+- **Bugs:** report a bug in this fork's changes in this repository's issues, and a
+  bug that also happens upstream to upstream.
+
+## Making a change
+
+1. Fork the repository and create a branch from `main`.
+2. Make the change, with tests. Keep it focused: one problem per pull request.
+3. Run the checks for the code you changed (see [Main Tasks](#main-tasks) and
+   [TESTING.md](TESTING.md)), at least `mise run pre-commit` or the equivalent
+   `cargo fmt`, `cargo clippy` and `cargo test` for the crates you touched.
+4. Open a pull request and fill in the template: what changes, why, and how you
+   checked it.
+
+## Contributor License Agreement
+
+Before we can merge your first pull request, you sign our
+[Contributor License Agreement](CLA.md) (CLA) once. CLA Assistant asks you on
+that pull request and records your signature; it then covers all your later
+contributions to Hamster's repositories. The agreement is based on the Apache
+Individual Contributor License Agreement. You keep the copyright in your work,
+and you grant Hamster a licence to use it, including the right to relicense
+it. To sign on behalf of a company, contact max@tryhamster.com.
+
+The agreement covers contributions to this fork. A change you send upstream
+instead follows upstream's rules, which ask for a
+[Developer Certificate of Origin](DCO) sign-off on each commit.
 
 ## The Critical Rule
 
@@ -26,115 +56,14 @@ OpenShell is agent-first, not agent-only. The distinction matters:
 - **Don't** submit code you can't explain without your agent open.
 - **Don't** use agents as a substitute for understanding the system. Read the RFCs, crate READMEs, and published docs.
 
-### Finding Work
+## Development setup
 
-Issues labeled [`good first issue`](https://github.com/NVIDIA/OpenShell/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22) are scoped, well-documented, and friendly to new contributors. Start there. If you need guidance, comment on the issue.
-
-An open issue is not necessarily accepted or ready for implementation. Inspect the repository’s current `state:*` labels and ask a maintainer when its status is unclear. A direct user request authorizes an agent to perform the requested phase without changing the issue’s disposition.
-
-## Before You Open an Issue
-
-Search open and closed issues for the same need. Bug reports and feature requests must include:
-
-1. **User Story:** attest that you personally use OpenShell and describe the specific use case and behavior you directly encountered or need. Agents must ask the human operator for this first-hand context before filing if it is missing.
-2. **Problem Statement:** a concise summary of what is broken or missing in the current behavior.
-3. **Impact / Why This Matters:** the consequences of the current behavior, the current workaround, and why that workaround is insufficient.
-4. **Acceptance Criteria:** specific, observable outcomes that define success.
-
-Feature requests must also propose a user-facing workflow and describe alternatives considered, including relevant OpenShell extension points. When an existing middleware, interceptor, provider, or other extension can satisfy the use case, prefer that path. Running another service alone is not grounds to dismiss it. For changes to configuration, CLI, SDK, or other user experience, include notional examples for human review. Bug reports must include reproduction steps using only an OpenShell deployment, the OpenShell version and relevant environment, and a small, redacted log excerpt when it materially clarifies the behavior. Do not install third-party tools solely to demonstrate reproducibility. Frame every issue entirely in terms of OpenShell.
-
-The project includes optional [agent skills](#agent-skills) for using OpenShell and contributing to the repository. Use them when they help you, but summarize any useful result in your own words rather than pasting a diagnostic transcript.
-
-### When to Open an Issue
-
-- A workflow behaves differently from what you need or reasonably expect.
-- OpenShell does not support an outcome that matters to your workflow.
-- The available documentation or configuration does not explain how to complete a supported workflow.
-- Security vulnerabilities must follow [SECURITY.md](SECURITY.md) — **not** GitHub issues.
-
-### When NOT to Open an Issue
-
-- General questions or open-ended discussion — use [GitHub Discussions](https://github.com/NVIDIA/OpenShell/discussions).
-- Security vulnerabilities — follow [SECURITY.md](SECURITY.md) instead.
-
-## Before You Submit a Change
-
-Do not start substantial issue-backed work until a maintainer has accepted the issue, unless a maintainer directly asks you to investigate or implement it. Once the work is authorized, use your agent to investigate the current code and behavior. If the issue contains earlier diagnostics, verify them rather than relying on them.
-
-Use agents and the repository skills as needed to understand the affected code, evaluate tradeoffs, implement the smallest coherent change, and verify it. The pull request should explain what changed and how it was tested; it should not substitute an agent transcript for the contributor's understanding.
-
-Follow this fork's configured repository protections and request only reviews required for the change.
-
-## Agent Skills
-
-OpenShell keeps skills for using the product separate from skills for developing the repository.
-
-### Skills for Using OpenShell
-
-Public skills live in `skills/` and work without an OpenShell source checkout. Install them with `npx skills add NVIDIA/OpenShell`.
-
-| Skill | Purpose |
-| --- | --- |
-| `openshell-cli` | CLI usage, sandbox lifecycle, provider management, and BYOC workflows |
-| `debug-openshell-cluster` | Diagnose gateway deployment and health issues |
-| `debug-inference` | Diagnose attached-provider inference, native endpoints, and migration from the retired managed endpoint |
-| `generate-sandbox-policy` | Generate YAML sandbox policies from requirements or API documentation |
-
-Public skills use `openshell --help` for installed command syntax and published OpenShell documentation for product concepts and configuration. They must not depend on repository-relative source or documentation files.
-
-### Agent Skills for Contributors
-
-Contributor and maintainer skills live in `.agents/skills/`. They are marked internal so the Agent Skills CLI excludes them from ordinary public discovery, but repository-aware agent harnesses can discover and load them natively. Internal metadata is a discovery filter, not an access-control boundary.
-
-| Category        | Skill                     | Purpose                                                                                             |
-| --------------- | ------------------------- | --------------------------------------------------------------------------------------------------- |
-| Contributing    | `create-spike`            | Investigate a problem, produce a structured GitHub issue                                            |
-| Contributing    | `create-rfc`              | Create RFC proposals from the repository template                                                   |
-| Contributing    | `build-from-issue`        | Plan and implement work from a GitHub issue (maintainer workflow)                                   |
-| Contributing    | `create-github-issue`     | Create well-structured GitHub issues                                                                |
-| Contributing    | `create-security-advisory` | Prepare structured vulnerability reports and authorized private GitHub advisory drafts             |
-| Contributing    | `create-github-pr`        | Create pull requests with proper conventions                                                        |
-| Reviewing       | `review-github-pr`        | Summarize PR diffs and key design decisions                                                         |
-| Reviewing       | `review-security-issue`   | Assess security issues and private advisories for severity and remediation                           |
-| Reviewing       | `fix-security-issue`      | Implement an approved security remediation plan                                                     |
-| Reviewing       | `watch-github-actions`    | Monitor CI pipeline status and logs                                                                 |
-| Reviewing       | `launch-openshell-gator`  | Launch and supervise OpenShell gator agents for issue and PR monitoring                             |
-| Reviewing       | `test-release-canary`     | Dispatch and iterate on the Release Canary workflow that smoke-tests published artifacts            |
-| Maintenance     | `release-openshell`       | Pick the latest qualified prerelease and tag its commit as stable                                   |
-| Triage          | `triage-issue`            | Assess, classify, and route community-filed issues                                                  |
-| Triage          | `review-triage-queue`     | Create a local, read-only queue report from GitHub intake                                           |
-| Triage          | `apply-triage-action`     | Apply, reject, or defer one explicitly selected triage recommendation                               |
-| Platform        | `helm-dev-environment`    | Start and manage the local Kubernetes development environment                                       |
-| Platform        | `tui-development`         | Development guide for the ratatui-based terminal UI                                                 |
-| Platform        | `build-openshell-mxc-windows` | Maintain and validate native x64 and ARM64 MSVC builds and MXC runtime on the `windows` branch |
-| Documentation   | `update-docs-from-commits` | Scan recent commits and draft doc updates for user-facing changes                                  |
-| Maintenance     | `sync-agent-infra`        | Detect and fix drift across agent-first infrastructure files                                        |
-| Maintenance     | `release-captain`         | Run the weekly Monday pre-flight and Tuesday stable release checklist                               |
-| Reference       | `sbom`                    | Generate SBOMs and resolve dependency licenses                                                      |
-
-### Issue Workflow
-
-Community issues move through triage, technical validation, and human acceptance. The repository's `state:*` labels record these stages. Follow [Label Discovery](#label-discovery) before applying or interpreting them; do not assume a fixed label list. An agent may assess evidence and request missing information. A maintainer decides whether to accept valid work and where it belongs on the roadmap.
-
-A direct request to an agent authorizes the requested planning or implementation. A request to plan alone does not authorize implementation. For unattended work, inspect current state descriptions, maintainer assignments, and comments to determine the authorized phase. Technical validation alone does not authorize implementation. Check for an existing owner, branch, or PR before starting.
-
-Do not file suspected vulnerabilities as public issues. Follow [SECURITY.md](SECURITY.md). Use the specialized security skills for authorized review or remediation.
-
-### Label Discovery
-
-Retrieve every page of repository labels and their descriptions:
-
-```shell
-gh api --paginate 'repos/{owner}/{repo}/labels?per_page=100' --jq '.[] | {name, description}'
-```
-
-The default `gh label list` output is limited to 30 labels. Do not treat that first page as the complete workflow definition. If a description is missing or ambiguous, check maintainer instructions and issue comments for the intended meaning. If it remains unclear, ask a maintainer to define it before changing the state or starting unattended work. Do not infer authorization from a label name alone.
-
-When recording a triage outcome, replace the previous assessment state rather than accumulating assessment labels. Preserve maintainer acceptance, execution state, roadmap decisions, and unrelated labels.
+The development setup is the same as upstream's. The sections below are kept from
+upstream's guide.
 
 ## Prerequisites
 
-Native Windows development uses the [`windows` branch](https://github.com/NVIDIA/OpenShell/tree/windows).
+Native Windows development uses the [`windows` branch](https://github.com/ai-openshell/openshell/tree/windows).
 Follow [Native Windows support](WINDOWS.md) for checkout, MSVC prerequisites,
 runtime requirements, and limitations. Target Windows implementation PRs at
 `windows`. Shared documentation can merge into `main`, but Windows-specific
@@ -263,7 +192,7 @@ mise run --skip-tools windows:build:x64
 
 For ARM64, use `windows:build:arm64` with ARM64 MSVC components and host-native
 LLVM. Keep the matching `libz3.dll` staged by the build beside the executables.
-See [Windows validation](https://github.com/NVIDIA/OpenShell/blob/windows/TESTING.md#native-windows-validation)
+See [Windows validation](https://github.com/ai-openshell/openshell/blob/windows/TESTING.md#native-windows-validation)
 for native tests and MXC E2E requirements. Docker is not required for the native
 Windows build or MXC runtime.
 
@@ -398,68 +327,9 @@ Follow [the protobuf API conventions](proto/README.md) when adding or changing
 gRPC contracts. The guide defines entity-reference naming, workspace selectors,
 field design, and schema-evolution rules.
 
-## Documentation
+## Pull requests
 
-If your change affects user-facing behavior (new flags, changed defaults, new features, bug fixes that contradict existing docs), update the relevant pages under `docs/` in the same PR and adjust `docs/index.yml` if navigation changes. For explicit navigation entries, keep `page:` aligned with `sidebar-title` when present and put relative `slug:` values in `docs/index.yml`. Reserve frontmatter `slug` for folder-discovered pages or absolute URL overrides. Keep every page URL equal to its file path under `docs/`; `mise run docs` checks this with `docs:nav`.
-
-To ensure your doc changes follow NVIDIA documentation style, use the `update-docs-from-commits` skill.
-It scans commits, identifies doc pages that need updates, and drafts content that follows the style guide in `docs/CONTRIBUTING.mdx`.
-
-To preview Fern docs locally:
-
-```bash
-mise run docs:serve
-```
-
-To run non-interactive validation:
-
-```bash
-mise run docs
-```
-
-PRs that touch `docs/**` or `fern/**` are validated by `.github/workflows/branch-docs.yml`, and they get a preview when `FERN_TOKEN` is available to the workflow.
-
-Release Dev publishes the `dev` docs version from `main`. Release publishes an immutable stable version and updates `latest`. See [fern/README.md](fern/README.md) for the source layout, version model, and publishing workflows.
-
-`docs/` is the source-of-truth docs tree. `fern/` contains the site configuration, components, theme assets, and its README.
-
-See [docs/CONTRIBUTING.mdx](docs/CONTRIBUTING.mdx) for the current docs authoring guide.
-
-## Stale Issues and Pull Requests
-
-Issues receive `state:stale` after 28 days without activity; pull requests receive it after 14 days. Issues labeled `roadmap`, `lifecycle:frozen`, or `state:frozen` are exempt from stale handling. Both frozen labels are supported while the naming convention is being decided. Issues close after another 14 days without activity; pull requests are not automatically closed. Comment on an item to reset the inactivity timer and remove its stale label.
-
-## Pull Requests
-
-1. Create a branch from `main`, or from the parent PR branch for dependent work, following [Branch Names](#branch-names).
-2. Make your changes with tests.
-3. Run the checks appropriate to the affected code and behavior, as described below.
-4. Open a PR using the `create-github-pr` skill or manually following the [PR template](.github/PULL_REQUEST_TEMPLATE.md).
-
-For release notes, describe the user-facing change in a few short, easy-to-read sentences in the optional **Release Notes** section of the PR description. Keep the section concise. Stable releases use it when non-empty; otherwise they summarize the PR title and description.
-
-This fork uses its repository permissions and configured required checks.
-For contributions to NVIDIA/OpenShell, follow the upstream repository's current issue acceptance and contributor requirements.
-
-### Branch Names
-
-Use `<type>/<issue-id>-<short-description>/<github-username>` for contributor branches. Choose the Conventional Commit type that describes the work, such as `feat`, `fix`, `refactor`, `chore`, `perf`, `docs`, `test`, or `ci`. The description is a short lowercase slug separated by hyphens; the final component is your GitHub login, not initials.
-
-For example, issue 1234 with contributor `octocat` uses `feat/1234-add-pagination/octocat`. A PR without an issue omits the issue ID, such as `fix/flaky-sandbox-tests/octocat`. Dependent PRs follow the same naming rule and branch from their parent PR's branch.
-
-Branches created by automation, such as Dependabot and CI mirror branches, keep their generated names. For private security work, follow the authorized disclosure workflow and use a neutral description that does not expose vulnerability details.
-
-### Choose Verification for the Change
-
-Choose checks based on the files changed and the behavior they can affect. Run the relevant formatter, linter, type or compile checks, and tests for those areas. Include dependent components when a shared API, schema, dependency, or build change can affect them.
-
-For contributor guidance, skills, Markdown, and issue or PR templates, validate formatting, links, YAML, and cross references as applicable. Run docs validation when published docs or navigation change. These changes do not require full Rust or SDK suites when they cannot affect those components.
-
-For code changes, run tests for the affected crates or SDKs and their dependent behavior. For sandbox, policy, or deployment infrastructure changes, run the relevant E2E lane. Broaden verification when the change spans components, focused checks fail, or a concrete regression risk remains.
-
-`mise run ci` runs the full repository checks, and `mise run pre-commit` runs broad formatting and lint checks. Use them when that scope is warranted; they are not blanket prerequisites for every change. Report what actually ran and any relevant limitation in the PR. Stop once the checks needed for the change have passed.
-
-### Commit Messages
+### Commit messages
 
 This project uses [Conventional Commits](https://www.conventionalcommits.org/). All commit messages must follow the format:
 
@@ -491,62 +361,6 @@ docs: update installation instructions
 chore(deps): bump tokio to 1.40
 ```
 
-### DCO
+## Code of Conduct
 
-All human contributions must include a `Signed-off-by` line in each commit message. This certifies you have the right to submit the work under the project license. Dependabot-authored dependency update PRs are allowlisted because the bot cannot sign commits.
-
-The project uses version 1.1 of the [Developer Certificate of Origin](https://developercertificate.org/):
-
-```text
-Developer Certificate of Origin
-Version 1.1
-
-Copyright (C) 2004, 2006 The Linux Foundation and its contributors.
-
-Everyone is permitted to copy and distribute verbatim copies of this
-license document, but changing it is not allowed.
-
-
-Developer's Certificate of Origin 1.1
-
-By making a contribution to this project, I certify that:
-
-(a) The contribution was created in whole or in part by me and I
-    have the right to submit it under the open source license
-    indicated in the file; or
-
-(b) The contribution is based upon previous work that, to the best
-    of my knowledge, is covered under an appropriate open source
-    license and I have the right under that license to submit that
-    work with modifications, whether created in whole or in part
-    by me, under the same open source license (unless I am
-    permitted to submit under a different license), as indicated
-    in the file; or
-
-(c) The contribution was provided directly to me by some other
-    person who certified (a), (b) or (c) and I have not modified
-    it.
-
-(d) I understand and agree that this project and the contribution
-    are public and that a record of the contribution (including all
-    personal information I submit with it, including my sign-off) is
-    maintained indefinitely and may be redistributed consistent with
-    this project or the open source license(s) involved.
-```
-
-```bash
-git commit --signoff --message "feat(sandbox): add new capability"
-```
-
-DCO sign-off is separate from cryptographic commit signing, and the two have different requirements:
-
-- **DCO sign-off** (`--signoff`) adds the `Signed-off-by` trailer to each commit. It applies to every contributor. The DCO Assistant bot also asks you to sign the DCO once, by commenting on your PR.
-- **Cryptographic commit signing** applies to org members and collaborators only. CI requires it so that copy-pr-bot can mirror your PR automatically; see [CI.md](CI.md#commit-signing) for setup.
-
-### PR testing checklist
-
-Only mark a checklist item as complete after you have run and verified it, not as a plan for what you intend to test. Unchecked boxes at submission are fine; they show what still needs verification before merge.
-
-## CI
-
-How PR CI runs, the `test:e2e`, `test:e2e-gpu`, and `test:e2e-kubernetes` labels, copy-pr-bot, and commit-signing setup are documented in [CI.md](CI.md).
+Everyone taking part follows our [Code of Conduct](CODE_OF_CONDUCT.md).

@@ -7,7 +7,8 @@ Hamster maintains it and handles security reports for it.
 
 Report vulnerabilities in this fork through
 [GitHub's private reporting form](https://github.com/gethamster/oss-openshell/security/advisories/new)
-(**Report a vulnerability** on the repository's Security tab). Only you and the
+(**Report a vulnerability** on the repository's Security tab), or by email to
+**max@tryhamster.com**. Only you and the
 Hamster maintainers can see the report. Do not disclose vulnerabilities in
 public issues, discussions or pull requests.
 
