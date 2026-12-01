@@ -1500,9 +1500,22 @@ pub(super) async fn resolve_provider_environment_from_records_with_policy_bindin
             }
         }
 
-        let resolved_refs = credentials
-            .resolve_provider_handles(provider, now_ms)
-            .await?;
+        let resolved_refs = match credentials.resolve_provider_handles(provider, now_ms).await {
+            Ok(resolved) => resolved,
+            // The credential authority no longer holds this provider's credential: a
+            // relay whose primary deleted it while this sandbox still had it attached
+            // (hosted System, 27 Nov 2026). The sandbox starts without this provider's
+            // stored credentials, and its readiness says why. Every other provider's
+            // credentials still reach it; any other failure still fails closed.
+            Err(status) if status.code() == tonic::Code::NotFound => {
+                warn!(
+                    provider_name = %name,
+                    "starting without a provider whose stored credential is gone"
+                );
+                crate::credentials::ResolvedProviderCredentials::default()
+            }
+            Err(status) => return Err(status),
+        };
         // Expired handles are removed by the credential runtime before values
         // reach this loop. Preserve omission evidence without exposing handles.
         if provider.credential_handles.keys().any(|key| {
@@ -15240,8 +15253,12 @@ pub(super) mod tests {
         assert!(!result.static_credential_bindings.contains_key("API_TOKEN"));
     }
 
+    /// A stored credential the authority no longer holds (hosted System, 27 Nov 2026: a
+    /// relay's primary deleted it while a sandbox still had the provider attached) does
+    /// not stop the sandbox: it starts without that provider's stored credentials, its
+    /// readiness says they are missing, and every other provider still reaches it.
     #[tokio::test]
-    async fn resolve_provider_env_rejects_unresolvable_credential_handle() {
+    async fn resolve_provider_env_starts_without_an_unresolvable_credential_handle() {
         let store = test_store().await;
         let config = openshell_core::Config::new(None).with_credential_drivers(["test-static"]);
         let credentials = crate::credentials::CredentialRuntime::from_config(&config).unwrap();
@@ -15263,21 +15280,32 @@ pub(super) mod tests {
         )
         .await
         .unwrap();
+        create_provider_record(
+            &store,
+            "default",
+            provider_with_values("static-provider", "unprofiled-static-api"),
+        )
+        .await
+        .unwrap();
         let other_credentials =
             crate::credentials::CredentialRuntime::from_config(&config).unwrap();
 
-        let err = resolve_provider_environment_with_credentials(
+        let result = resolve_provider_environment_with_credentials(
             &store,
             &catalog,
             "default",
-            &["github-local".to_string()],
+            &["github-local".to_string(), "static-provider".to_string()],
             &other_credentials,
         )
         .await
-        .unwrap_err();
+        .unwrap();
 
-        assert_eq!(err.code(), Code::NotFound);
-        assert!(err.message().contains("credential handle"));
+        assert!(!result.environment.contains_key("GITHUB_TOKEN"));
+        assert_eq!(
+            result.readiness_reason,
+            openshell_core::proto::ProviderReadinessReason::CredentialExpired
+        );
+        assert_eq!(result.get("API_TOKEN"), Some(&"token-123".to_string()));
     }
 
     #[tokio::test]
