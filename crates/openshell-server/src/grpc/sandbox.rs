@@ -3924,7 +3924,9 @@ async fn stream_exec_over_relay(
         tx.clone(),
     );
 
+    let tracked = completion.is_some();
     let exec_result = wait_for_exec_terminal(exec, execution_timeout, completion).await;
+    log_exec_end("ExecSandbox", sandbox_id, channel_id, tracked, &exec_result);
     if matches!(exec_result, Ok(None)) {
         let _ = tx
             .send(Ok(ExecSandboxEvent {
@@ -4002,7 +4004,15 @@ async fn stream_interactive_exec_over_relay(
         tx.clone(),
     );
 
+    let tracked = completion.is_some();
     let exec_result = wait_for_exec_terminal(exec, execution_timeout, completion).await;
+    log_exec_end(
+        "ExecSandboxInteractive",
+        sandbox_id,
+        channel_id,
+        tracked,
+        &exec_result,
+    );
     if matches!(exec_result, Ok(None)) {
         let _ = tx
             .send(Ok(ExecSandboxEvent {
@@ -4035,6 +4045,47 @@ async fn stream_interactive_exec_over_relay(
         .await;
 
     Ok(())
+}
+
+/// One line per relayed exec end, so an unresolved request-ID admission can be traced
+/// to the timeout or error that left it. `tracked` means the exec carried a request ID.
+fn log_exec_end(
+    method: &str,
+    sandbox_id: &str,
+    channel_id: &str,
+    tracked: bool,
+    result: &Result<Option<i32>, Status>,
+) {
+    let admission = if !tracked {
+        "none"
+    } else if matches!(result, Ok(Some(_))) {
+        "resolved"
+    } else {
+        "unresolved"
+    };
+    match result {
+        Ok(Some(exit_code)) => info!(
+            sandbox_id = %sandbox_id,
+            channel_id = %channel_id,
+            exit_code,
+            admission,
+            "{method} (relay): command ended"
+        ),
+        Ok(None) => warn!(
+            sandbox_id = %sandbox_id,
+            channel_id = %channel_id,
+            exit_code = 124,
+            admission,
+            "{method} (relay): command ended by the gateway execution timeout"
+        ),
+        Err(status) => warn!(
+            sandbox_id = %sandbox_id,
+            channel_id = %channel_id,
+            code = ?status.code(),
+            admission,
+            "{method} (relay): command ended without an exit status"
+        ),
+    }
 }
 
 /// `Ok(Some(code))` requires a real SSH `ExitStatus`, including nonzero codes.
