@@ -1004,3 +1004,30 @@ async fn configuration_update_rejects_reserved_environment_without_writes() {
     ));
     assert!(state.lock().unwrap().calls.is_empty());
 }
+
+#[tokio::test]
+async fn driver_advertises_and_answers_operation_settlement() {
+    use openshell_core::compute::ComputeDriver as _;
+    let (driver, _) = fixture(SANDBOX_VERSION_V1BETA1, false);
+    let metadata = driver.capabilities().unwrap().extension.unwrap();
+    assert!(
+        metadata
+            .supported_capabilities
+            .iter()
+            .any(|value| value == openshell_core::extension_protocol::COMPUTE_OPERATION_SETTLEMENT)
+    );
+    // A claim left by an exited gateway process has no running call here.
+    let service = crate::ComputeDriverService::new_in_process(driver);
+    tokio::time::timeout(
+        Duration::from_secs(1),
+        service.settle_sandbox_operations(tonic::Request::new(
+            openshell_core::proto::compute::v1::SettleSandboxOperationsRequest {
+                sandbox_id: "orphaned".into(),
+                name: "orphaned".into(),
+            },
+        )),
+    )
+    .await
+    .expect("settlement must not wait for an exited process")
+    .unwrap();
+}

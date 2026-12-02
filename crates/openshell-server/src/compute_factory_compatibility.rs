@@ -191,3 +191,26 @@ async fn registered_opt_in_hook_supplies_the_optional_updater() {
         "example/workload:v2"
     );
 }
+
+#[tokio::test]
+async fn registered_opt_in_in_process_driver_settles_orphaned_operations() {
+    // A gateway restart leaves an in-process driver's claims without an owner.
+    // Without the settlement driver they block stop and delete forever.
+    let runtime = registered_runtime(OptInFactory {
+        driver: Arc::new(FakeComputeDriver::new().with_operation_settlement()),
+        legacy_build_calls: Arc::new(AtomicUsize::new(0)),
+        opt_in_calls: Arc::new(AtomicUsize::new(0)),
+    })
+    .await;
+    assert!(runtime.settles_orphaned_operations_for_test());
+}
+
+#[tokio::test]
+async fn settlement_capability_alone_does_not_register_an_in_process_settler() {
+    let runtime = registered_runtime(BaselineFactory {
+        driver: Arc::new(FakeComputeDriver::new().with_operation_settlement()),
+        calls: Arc::new(AtomicUsize::new(0)),
+    })
+    .await;
+    assert!(!runtime.settles_orphaned_operations_for_test());
+}

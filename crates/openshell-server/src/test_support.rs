@@ -278,6 +278,20 @@ impl FakeComputeDriver {
     }
 
     #[must_use]
+    pub fn with_operation_settlement(self) -> Self {
+        self.with_state(|state| {
+            state
+                .capabilities
+                .extension
+                .as_mut()
+                .unwrap()
+                .supported_capabilities
+                .push(openshell_core::extension_protocol::COMPUTE_OPERATION_SETTLEMENT.into());
+        });
+        self
+    }
+
+    #[must_use]
     pub fn calls(&self) -> Vec<FakeComputeDriverCall> {
         self.with_state(|state| state.calls.clone())
     }

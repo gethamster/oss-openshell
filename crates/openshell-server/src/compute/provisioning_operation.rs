@@ -393,6 +393,11 @@ impl ComputeRuntime {
                 })
     }
 
+    #[cfg(test)]
+    pub(crate) fn settles_orphaned_operations_for_test(&self) -> bool {
+        self.settles_orphaned_operations()
+    }
+
     /// The pending claim's operation ID when no live process owns it.
     async fn orphaned_operation(&self, sandbox: &Sandbox) -> Result<Option<String>, Status> {
         if !provisioning_deadline::driver_operation_pending(sandbox)
