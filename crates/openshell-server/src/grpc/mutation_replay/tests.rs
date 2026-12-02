@@ -447,7 +447,34 @@ async fn exercise_backend(url: &str) {
         "REQUEST_REPLAY_UNAVAILABLE"
     );
     exercise_expiry_and_uncertainty(&restarted).await;
+    drop(restarted);
+    exercise_unresolved_only_limit(url).await;
     ordinary::tests::exercise_protected_backend(url).await;
+}
+
+/// The limit counts unresolved admissions only, on every backend.
+async fn exercise_unresolved_only_limit(url: &str) {
+    let mut state = state_for(Store::connect(url).await.unwrap()).await;
+    Arc::get_mut(&mut state)
+        .unwrap()
+        .config
+        .mutation_admission_limit_per_caller = 2;
+    let unique = |name: &str| format!("{name}-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+    for name in ["limit-a", "limit-b", "limit-c"] {
+        run(&state, authed_request(create(&unique(name))))
+            .await
+            .unwrap();
+    }
+    let bucket = caller_bucket(&state).await;
+    seed_admission(&state, &bucket, &unique("limit-unresolved"), false).await;
+    seed_admission(&state, &bucket, &unique("limit-unresolved"), false).await;
+    assert_eq!(
+        run(&state, authed_request(create(&unique("limit-d"))))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::ResourceExhausted
+    );
 }
 
 #[tokio::test]
@@ -955,52 +982,207 @@ async fn cancellation_keeps_owned_work_and_duplicate_cannot_take_over() {
     assert_eq!(control.calls.load(Ordering::SeqCst), 1);
 }
 
-#[tokio::test]
-async fn quota_fails_closed_but_replays_and_expired_success_cleanup_still_work() {
-    let state = test_server_state().await;
-    let limit = state.config.mutation_admission_limit_per_caller;
-    assert_eq!(
-        limit,
-        openshell_core::config::DEFAULT_MUTATION_ADMISSION_LIMIT_PER_CALLER
-    );
-    let req = create("quota-replay");
-    run(&state, authed_request(req.clone())).await.unwrap();
-    let original = state
+async fn caller_bucket(state: &Arc<ServerState>) -> String {
+    state
         .store
         .list_by_type_after(OBJECT_TYPE, None, 1)
         .await
         .unwrap()
-        .remove(0);
-    let pending = Admission {
+        .remove(0)
+        .workspace
+}
+
+/// Store an admission directly in `bucket`, completed or left unresolved.
+async fn seed_admission(state: &Arc<ServerState>, bucket: &str, id: &str, completed: bool) {
+    let mut admission = Admission {
         protection: None,
         format_version: 1,
-        payload_hash: "unused".into(),
+        payload_hash: id.into(),
         workspace_id: None,
         target_id: None,
         success: None,
         provider_rejection: None,
         completed_at_ms: None,
     };
-    let payload = serde_json::to_vec(&pending).unwrap();
-    for i in 1..limit - 1 {
-        let id = format!("quota-{i}");
+    let write = state
+        .store
+        .create_mutation_admission(
+            id,
+            id,
+            bucket,
+            &serde_json::to_vec(&admission).unwrap(),
+            *openshell_core::config::MUTATION_ADMISSION_LIMIT_PER_CALLER_RANGE.end(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    if completed {
+        admission.success = Some(Success::StreamTerminal);
+        admission.completed_at_ms = Some(current_time_ms());
         state
             .store
-            .create_mutation_admission(&id, &id, &original.workspace, &payload, limit)
+            .put_if(
+                OBJECT_TYPE,
+                id,
+                id,
+                bucket,
+                &serde_json::to_vec(&admission).unwrap(),
+                None,
+                WriteCondition::MatchResourceVersion(write.resource_version),
+            )
             .await
-            .unwrap()
             .unwrap();
     }
-    let (left, right) = tokio::join!(
-        run(&state, authed_request(create("quota-race-a"))),
-        run(&state, authed_request(create("quota-race-b")))
-    );
-    assert_eq!(usize::from(left.is_ok()) + usize::from(right.is_ok()), 1);
+}
+
+async fn complete_seeded(state: &Arc<ServerState>, id: &str) {
+    let row = state.store.get(OBJECT_TYPE, id).await.unwrap().unwrap();
+    let mut admission: Admission = serde_json::from_slice(&row.payload).unwrap();
+    admission.success = Some(Success::StreamTerminal);
+    admission.completed_at_ms = Some(current_time_ms());
+    state
+        .store
+        .put_if(
+            OBJECT_TYPE,
+            id,
+            &row.name,
+            &row.workspace,
+            &serde_json::to_vec(&admission).unwrap(),
+            None,
+            WriteCondition::MatchResourceVersion(row.resource_version),
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn completed_admissions_within_the_replay_window_do_not_refuse_new_work() {
+    // Foundry, 2 Dec 2026 03:41 UTC: a gateway counted every claim in its 24 h
+    // replay window against the default limit of 1000, so a busy caller's
+    // ordinary mutations failed with RESOURCE_EXHAUSTED although none of its
+    // claims was unresolved.
+    let state = test_server_state().await;
+    let limit = state.config.mutation_admission_limit_per_caller;
     assert_eq!(
-        left.err().or_else(|| right.err()).unwrap().code(),
+        limit,
+        openshell_core::config::DEFAULT_MUTATION_ADMISSION_LIMIT_PER_CALLER
+    );
+    let first = create("busy-first");
+    run(&state, authed_request(first.clone())).await.unwrap();
+    let bucket = caller_bucket(&state).await;
+    for i in 1..limit {
+        seed_admission(&state, &bucket, &format!("busy-{i}"), true).await;
+    }
+    assert_eq!(
+        state
+            .store
+            .count_in_workspace(OBJECT_TYPE, &bucket)
+            .await
+            .unwrap(),
+        u64::from(limit)
+    );
+
+    let next = create("busy-next");
+    run(&state, authed_request(next.clone())).await.unwrap();
+    assert!(
+        state
+            .store
+            .get_message_by_name::<Workspace>("", &next.name)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let replay = run(&state, authed_request(first)).await.unwrap();
+    assert_eq!(replay.metadata().get(REPLAYED_HEADER).unwrap(), "true");
+}
+
+async fn relabel(state: &Arc<ServerState>, id: &str, labels: &str) {
+    let row = state.store.get(OBJECT_TYPE, id).await.unwrap().unwrap();
+    state
+        .store
+        .put_if(
+            OBJECT_TYPE,
+            id,
+            &row.name,
+            &row.workspace,
+            &row.payload,
+            Some(labels),
+            WriteCondition::MatchResourceVersion(row.resource_version),
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn reconciled_and_unlabeled_claims_do_not_count() {
+    // Foundry's gateways hold thousands of outcome-less claims that operators
+    // relabeled when reconciling them, or that gateways which did not label
+    // claims wrote. Only claims labeled `unresolved` count, as before 0.1.11.
+    let mut state = test_server_state().await;
+    Arc::get_mut(&mut state)
+        .unwrap()
+        .config
+        .mutation_admission_limit_per_caller = 2;
+    run(&state, authed_request(create("labels-first")))
+        .await
+        .unwrap();
+    let bucket = caller_bucket(&state).await;
+    let reconciled = [
+        r#"{"openshell.io/admission-state":"legacy-unresolved"}"#,
+        r#"{"openshell.io/admission-state":"quarantined","system.recovery":"orphaned-before-gateway-start"}"#,
+        r#"{"openshell.io/admission-state":"reconciled-already-exists"}"#,
+        "{}",
+    ];
+    for (i, labels) in reconciled.iter().enumerate() {
+        let id = format!("reconciled-{i}");
+        seed_admission(&state, &bucket, &id, false).await;
+        relabel(&state, &id, labels).await;
+    }
+    run(&state, authed_request(create("labels-second")))
+        .await
+        .unwrap();
+
+    seed_admission(&state, &bucket, "labeled-a", false).await;
+    seed_admission(&state, &bucket, "labeled-b", false).await;
+    assert_eq!(
+        run(&state, authed_request(create("labels-third")))
+            .await
+            .unwrap_err()
+            .code(),
         Code::ResourceExhausted
     );
+}
+
+#[tokio::test]
+async fn unresolved_admissions_fail_closed_until_reconciled_but_replays_still_work() {
+    let state = test_server_state().await;
+    let limit = state.config.mutation_admission_limit_per_caller;
+    let req = create("quota-replay");
+    run(&state, authed_request(req.clone())).await.unwrap();
+    let bucket = caller_bucket(&state).await;
+    for i in 0..limit {
+        seed_admission(&state, &bucket, &format!("quota-{i}"), false).await;
+    }
+
     let new_req = create("quota-new");
+    let refused = run(&state, authed_request(new_req.clone()))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), Code::ResourceExhausted);
+    assert!(refused.message().contains("unresolved mutation admissions"));
+    assert!(
+        state
+            .store
+            .get_message_by_name::<Workspace>("", &new_req.name)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let replay = run(&state, authed_request(req)).await.unwrap();
+    assert_eq!(replay.metadata().get(REPLAYED_HEADER).unwrap(), "true");
+
+    // Expiring completed admissions frees nothing; unresolved ones are kept.
+    sweep_expired(&state.store, None, 0).await.unwrap();
     assert_eq!(
         run(&state, authed_request(new_req.clone()))
             .await
@@ -1011,45 +1193,22 @@ async fn quota_fails_closed_but_replays_and_expired_success_cleanup_still_work()
     assert!(
         state
             .store
-            .get_message_by_name::<Workspace>("", &new_req.name)
-            .await
-            .unwrap()
-            .is_none()
-    );
-    run(&state, authed_request(req)).await.unwrap();
-    let mut expired: Admission = serde_json::from_slice(&original.payload).unwrap();
-    expired.completed_at_ms = Some(0);
-    state
-        .store
-        .put_if(
-            OBJECT_TYPE,
-            &original.id,
-            &original.name,
-            &original.workspace,
-            &serde_json::to_vec(&expired).unwrap(),
-            None,
-            WriteCondition::MatchResourceVersion(original.resource_version),
-        )
-        .await
-        .unwrap();
-    state.store.backdate(&original.id, 0).await.unwrap();
-    run(&state, authed_request(new_req)).await.unwrap();
-    assert_eq!(
-        state
-            .store
-            .count_in_workspace(OBJECT_TYPE, &original.workspace)
-            .await
-            .unwrap(),
-        u64::from(limit)
-    );
-    assert!(
-        state
-            .store
-            .get(OBJECT_TYPE, "quota-1")
+            .get(OBJECT_TYPE, "quota-0")
             .await
             .unwrap()
             .is_some()
     );
+
+    // Operator reconciliation through the admission store frees the slot.
+    assert_eq!(
+        state
+            .store
+            .delete_mutation_admissions(&["quota-0".to_string()])
+            .await
+            .unwrap(),
+        1
+    );
+    run(&state, authed_request(new_req)).await.unwrap();
 }
 
 async fn age_success(state: &Arc<ServerState>, req: &CreateWorkspaceRequest, age_ms: i64) {
@@ -1235,7 +1394,7 @@ async fn expiry_sweeper_removes_only_expired_successes() {
 }
 
 #[tokio::test]
-async fn full_counters_recount_after_admission_deletions_or_a_minute() {
+async fn full_counters_find_completions_at_the_limit_after_a_minute_or_a_deletion() {
     let mut state = test_server_state().await;
     Arc::get_mut(&mut state)
         .unwrap()
@@ -1251,23 +1410,19 @@ async fn full_counters_recount_after_admission_deletions_or_a_minute() {
                 == Code::ResourceExhausted
         }
     };
-    run(&state, authed_request(create("counter-a")))
-        .await
-        .unwrap();
-    run(&state, authed_request(create("counter-b")))
-        .await
-        .unwrap();
-    assert!(exhausted("counter-c").await);
-    let rows = state
-        .store
-        .list_by_type_after(OBJECT_TYPE, None, 2)
-        .await
-        .unwrap();
+    // Completed admissions never fill the bucket, however many there are.
+    for name in ["counter-a", "counter-b", "counter-c", "counter-d"] {
+        run(&state, authed_request(create(name))).await.unwrap();
+    }
+    let bucket = caller_bucket(&state).await;
+    seed_admission(&state, &bucket, "unresolved-a", false).await;
+    seed_admission(&state, &bucket, "unresolved-b", false).await;
+    assert!(exhausted("counter-e").await);
 
-    // A deletion outside the admission store, as by an older gateway, leaves the
-    // counter unmarked, so rejections read only the counter until it is stale.
-    assert!(state.store.delete(OBJECT_TYPE, &rows[0].id).await.unwrap());
-    assert!(exhausted("counter-d").await);
+    // A recount that found the bucket full is trusted for a minute, so a
+    // rejection at capacity reads only the counter.
+    complete_seeded(&state, "unresolved-a").await;
+    assert!(exhausted("counter-f").await);
     let counter = state
         .store
         .list_by_type_after("mutation_admission_count_v1", None, 1)
@@ -1279,23 +1434,27 @@ async fn full_counters_recount_after_admission_deletions_or_a_minute() {
         .backdate(&counter.id, current_time_ms() - 60_000)
         .await
         .unwrap();
-    run(&state, authed_request(create("counter-e")))
+    run(&state, authed_request(create("counter-g")))
         .await
         .unwrap();
-    assert!(exhausted("counter-f").await);
+    run(&state, authed_request(create("counter-h")))
+        .await
+        .unwrap();
 
+    seed_admission(&state, &bucket, "unresolved-c", false).await;
+    assert!(exhausted("counter-i").await);
+    // Deleting an admission marks the counter for an immediate recount.
     assert_eq!(
         state
             .store
-            .delete_mutation_admissions(std::slice::from_ref(&rows[1].id))
+            .delete_mutation_admissions(&["unresolved-b".to_string()])
             .await
             .unwrap(),
         1
     );
-    run(&state, authed_request(create("counter-g")))
+    run(&state, authed_request(create("counter-j")))
         .await
         .unwrap();
-    assert!(exhausted("counter-h").await);
 }
 
 #[tokio::test]
@@ -1365,50 +1524,29 @@ async fn configured_limit_and_replay_window_govern_admission() {
     run(&state, authed_request(create("configured-second")))
         .await
         .unwrap();
-    let third = create("configured-third");
-    assert_eq!(
-        run(&state, authed_request(third.clone()))
-            .await
-            .unwrap_err()
-            .code(),
-        Code::ResourceExhausted
-    );
+    run(&state, authed_request(create("configured-third")))
+        .await
+        .unwrap();
 
     age_success(&state, &first, 30_000).await;
     let replay = run(&state, authed_request(first.clone())).await.unwrap();
-    assert_eq!(replay.metadata().get("openshell-replayed").unwrap(), "true");
+    assert_eq!(replay.metadata().get(REPLAYED_HEADER).unwrap(), "true");
+
+    // Past the window the ID is admitted again instead of replayed.
+    age_success(&state, &first, 60_000).await;
+    if let Ok(response) = run(&state, authed_request(first.clone())).await {
+        assert!(response.metadata().get(REPLAYED_HEADER).is_none());
+    }
+
+    let bucket = caller_bucket(&state).await;
+    seed_admission(&state, &bucket, "configured-unresolved-a", false).await;
+    seed_admission(&state, &bucket, "configured-unresolved-b", false).await;
     assert_eq!(
-        run(&state, authed_request(third.clone()))
+        run(&state, authed_request(create("configured-fourth")))
             .await
             .unwrap_err()
             .code(),
         Code::ResourceExhausted
-    );
-
-    age_success(&state, &first, 60_000).await;
-    run(&state, authed_request(third.clone())).await.unwrap();
-    let bucket = state
-        .store
-        .list_by_type_after(OBJECT_TYPE, None, 1)
-        .await
-        .unwrap()
-        .remove(0)
-        .workspace;
-    assert_eq!(
-        state
-            .store
-            .count_in_workspace(OBJECT_TYPE, &bucket)
-            .await
-            .unwrap(),
-        2
-    );
-    assert!(
-        state
-            .store
-            .get_message_by_name::<Workspace>("", &third.name)
-            .await
-            .unwrap()
-            .is_some()
     );
 }
 

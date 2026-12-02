@@ -3,12 +3,21 @@
 
 //! Durable mutation admission accounting shared by both backends.
 //!
-//! Each caller bucket has a counter row. Admission increments it under the
-//! bucket lock. Deleting admissions marks the counter for recount instead of
-//! decrementing it, and admission recounts a full counter only when it is marked
-//! or was last written over a minute ago. A rejection at capacity therefore reads
-//! one row, and counts left stale by writers that do not maintain counters, such
-//! as older gateway versions, correct themselves within a minute.
+//! The per-caller limit counts only unresolved admissions: claims whose outcome
+//! was never recorded. Admission writes [`UNRESOLVED_LABELS`] and completion
+//! clears them, so the limit counts rows labeled `unresolved`. An operator who
+//! reconciles a claim relabels it (for example `legacy-unresolved`), and rows
+//! written by gateway versions that did not label claims are not counted.
+//! Completed admissions stay replayable until the expiry sweeper removes them,
+//! but never refuse new work.
+//!
+//! Each caller bucket has a counter row, a cached upper bound on its unresolved
+//! admissions. Admission increments it under the bucket lock; completion does
+//! not decrement it. When the cached count reaches the limit, admission
+//! recounts the unresolved admissions, unless a recount within the last minute
+//! already found the bucket full and nothing has since marked it for recount.
+//! A full bucket therefore costs one count per minute, and capacity freed by
+//! completions is found as soon as the cached count reaches the limit.
 
 use super::{PersistenceResult, WriteResult, current_time_ms};
 
@@ -16,7 +25,12 @@ pub const ADMISSION_OBJECT_TYPE: &str = "mutation_admission_v1";
 pub(super) const COUNTER_OBJECT_TYPE: &str = "mutation_admission_count_v1";
 /// Counter `status` while deleted admissions are not yet reflected in its count.
 pub(super) const RECOUNT_STATUS: &str = "recount";
+/// Counter `status` after a recount found the bucket full. Older gateways read
+/// any status as a recount mark, which only costs them an extra count.
+pub(super) const FULL_STATUS: &str = "full";
 const RECOUNT_INTERVAL_MS: i64 = 60_000;
+/// Labels of an unresolved admission; completion replaces them with none.
+pub(super) const UNRESOLVED_LABELS: &str = r#"{"openshell.io/admission-state":"unresolved"}"#;
 
 pub(super) fn counter_id(bucket: &str) -> String {
     format!("mutation-admission-count:{bucket}")
@@ -46,18 +60,47 @@ impl CompletedAdmission {
     }
 }
 
-/// A counter row stores `count` in the `hit_count` column and the recount mark
-/// as `status = RECOUNT_STATUS`, reusing existing `objects` columns.
+/// A counter row stores `count` in the `hit_count` column and its state in
+/// `status`, reusing existing `objects` columns.
 pub(super) struct Counter {
     pub count: i64,
-    pub recount: bool,
+    pub state: CounterState,
     pub updated_at_ms: i64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CounterState {
+    /// Maintained by increments since the last recount.
+    Incremented,
+    /// Deleted admissions are not yet reflected in the count.
+    Recount,
+    /// A recount found the bucket full.
+    Full,
+}
+
+impl CounterState {
+    pub(super) fn from_status(status: Option<&str>) -> Self {
+        match status {
+            None => Self::Incremented,
+            Some(FULL_STATUS) => Self::Full,
+            Some(_) => Self::Recount,
+        }
+    }
+
+    pub(super) fn status(self) -> Option<&'static str> {
+        match self {
+            Self::Incremented => None,
+            Self::Recount => Some(RECOUNT_STATUS),
+            Self::Full => Some(FULL_STATUS),
+        }
+    }
 }
 
 /// Backend statements run inside one transaction that holds the bucket lock.
 pub(super) trait AdmissionTx {
     async fn counter(&mut self, bucket: &str) -> PersistenceResult<Option<Counter>>;
-    async fn count(&mut self, bucket: &str) -> PersistenceResult<i64>;
+    /// Count the bucket's admissions labeled `unresolved`.
+    async fn count_unresolved(&mut self, bucket: &str) -> PersistenceResult<i64>;
     async fn insert(
         &mut self,
         id: &str,
@@ -75,7 +118,8 @@ pub(super) trait AdmissionTx {
     async fn commit(self) -> PersistenceResult<()>;
 }
 
-/// Insert an admission unless its bucket already holds `limit` admissions.
+/// Insert an admission unless its bucket already holds `limit` unresolved
+/// admissions.
 pub(super) async fn admit(
     mut tx: impl AdmissionTx,
     id: &str,
@@ -86,15 +130,17 @@ pub(super) async fn admit(
 ) -> PersistenceResult<Option<WriteResult>> {
     let now_ms = current_time_ms();
     let limit = i64::from(limit);
-    let stale = |counter: &Counter| {
-        counter.recount || now_ms.saturating_sub(counter.updated_at_ms) >= RECOUNT_INTERVAL_MS
+    // Trust a full count only when a recent recount produced it.
+    let trusted_full = |counter: &Counter| {
+        counter.state == CounterState::Full
+            && now_ms.saturating_sub(counter.updated_at_ms) < RECOUNT_INTERVAL_MS
     };
     let (mut counter, recounted) = match tx.counter(bucket).await? {
-        Some(counter) if counter.count < limit || !stale(&counter) => (counter, false),
+        Some(counter) if counter.count < limit || trusted_full(&counter) => (counter, false),
         _ => (
             Counter {
-                count: tx.count(bucket).await?,
-                recount: false,
+                count: tx.count_unresolved(bucket).await?,
+                state: CounterState::Incremented,
                 updated_at_ms: now_ms,
             },
             true,
@@ -104,6 +150,9 @@ pub(super) async fn admit(
     if admitted {
         tx.insert(id, name, bucket, payload, now_ms).await?;
         counter.count += 1;
+        counter.state = CounterState::Incremented;
+    } else if recounted {
+        counter.state = CounterState::Full;
     }
     if admitted || recounted {
         tx.put_counter(bucket, &counter, now_ms).await?;
