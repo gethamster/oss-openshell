@@ -4799,8 +4799,9 @@ fn verify_docker_start_generation_value(
         return Ok(());
     }
     Err(Status::failed_precondition(format!(
-        "Docker sandbox is already running generation {}",
-        active.trim()
+        "Docker sandbox is already running generation {}, not the requested generation {}",
+        active.trim(),
+        requested.as_str()
     )))
 }
 
