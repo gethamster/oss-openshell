@@ -12,6 +12,7 @@ use std::path::PathBuf;
 
 use clap::Parser;
 use openshell_core::VERSION;
+use openshell_core::proto::compute::v1::compute_driver_operation_settlement_server::ComputeDriverOperationSettlementServer;
 use openshell_core::proto::compute::v1::compute_driver_server::ComputeDriverServer;
 use openshell_driver_podman::config::settings_from_table;
 use openshell_driver_podman::driver::check_backend;
@@ -114,12 +115,17 @@ async fn run(
     let deferred = Deferred::new(launch.configured(), |service: &ComputeDriverService| {
         ComputeDriverServer::new(service.clone())
     });
+    let operation_settlement =
+        Deferred::new(launch.configured(), |service: &ComputeDriverService| {
+            ComputeDriverOperationSettlementServer::new(service.clone())
+        });
 
     info!(socket = %args.bind_socket.display(), "Starting Podman compute driver");
     tonic::transport::Server::builder()
         .layer(openshell_otel::compute_driver_rpc_layer())
         .add_service(launch.into_server())
         .add_service(deferred)
+        .add_service(operation_settlement)
         .serve_with_incoming_shutdown(
             openshell_core::external_driver_socket::SameUidUnixIncoming::new(listener)
                 .expecting_peer_pid(args.expected_peer_pid),

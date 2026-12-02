@@ -19,7 +19,7 @@ use tonic::{Request, Response, Status};
 
 use crate::KubernetesComputeDriver;
 use crate::WorkspaceMode;
-use crate::operations::OperationTracker;
+use openshell_core::compute::operations::OperationTracker;
 
 type ComputeDriverWatchStream =
     Pin<Box<dyn Stream<Item = Result<WatchSandboxesEvent, Status>> + Send + 'static>>;

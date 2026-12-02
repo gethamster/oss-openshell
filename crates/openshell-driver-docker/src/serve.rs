@@ -14,6 +14,7 @@ use std::path::PathBuf;
 use clap::Parser;
 use openshell_core::VERSION;
 use openshell_core::proto::compute::v1::compute_driver_configuration_updates_server::ComputeDriverConfigurationUpdatesServer;
+use openshell_core::proto::compute::v1::compute_driver_operation_settlement_server::ComputeDriverOperationSettlementServer;
 use openshell_core::proto::compute::v1::compute_driver_server::ComputeDriverServer;
 use openshell_driver_docker::launch::{check_backend, settings_from_table};
 use openshell_driver_docker::{ComputeDriverService, DockerComputeConfig, DockerComputeDriver};
@@ -109,13 +110,17 @@ async fn run(
     let shutdown = launch.shutdown();
     #[cfg(unix)]
     openshell_driver_sdk::watch_parent(args.expected_peer_pid, shutdown.clone());
-    // One configured service backs both gRPC services.
+    // One configured service backs every gRPC service.
     let compute = Deferred::new(launch.configured(), |service: &ComputeDriverService| {
         ComputeDriverServer::new(service.clone())
     });
     let configuration_updates =
         Deferred::new(launch.configured(), |service: &ComputeDriverService| {
             ComputeDriverConfigurationUpdatesServer::new(service.clone())
+        });
+    let operation_settlement =
+        Deferred::new(launch.configured(), |service: &ComputeDriverService| {
+            ComputeDriverOperationSettlementServer::new(service.clone())
         });
 
     info!(socket = %args.bind_socket.display(), "Starting Docker compute driver");
@@ -124,6 +129,7 @@ async fn run(
         .add_service(launch.into_server())
         .add_service(compute)
         .add_service(configuration_updates)
+        .add_service(operation_settlement)
         .serve_with_incoming_shutdown(
             openshell_core::external_driver_socket::SameUidUnixIncoming::new(listener)
                 .expecting_peer_pid(args.expected_peer_pid),

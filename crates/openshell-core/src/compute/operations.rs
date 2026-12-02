@@ -1,11 +1,12 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Lifecycle operations this driver process has accepted and not yet finished.
+//! Lifecycle operations a driver process has accepted and not yet finished.
 //!
-//! The driver's resource changes are made only by calls running in this
-//! process. A call from an earlier process ended with that process, so
-//! settlement for a sandbox waits only for the calls this process is running.
+//! A driver whose resource changes are made only by work running in its own
+//! process answers `SettleSandboxOperations` with this tracker. Work from an
+//! earlier process ended with that process, so settlement for a sandbox waits
+//! only for the work this process is running.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};

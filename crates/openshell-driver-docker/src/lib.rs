@@ -26,6 +26,7 @@ use bollard::query_parameters::{
 };
 use bytes::Bytes;
 use futures::{Stream, StreamExt};
+use openshell_core::compute::operations::OperationTracker;
 use openshell_core::config::DEFAULT_STOP_TIMEOUT_SECS;
 use openshell_core::driver_mounts;
 use openshell_core::driver_utils::{
@@ -414,6 +415,9 @@ pub struct DockerComputeDriver {
     control_processes: Arc<Mutex<HashMap<String, DockerControlProcess>>>,
     runtime_failures: Arc<Mutex<HashMap<String, DockerRuntimeFailure>>>,
     image_update_gates: Arc<image_update::Gates>,
+    /// Lifecycle work running in this process, including provisioning that
+    /// continues after `CreateSandbox` returns. Settlement waits for it.
+    operations: OperationTracker,
 }
 
 struct DockerControlProcess {
@@ -1078,6 +1082,7 @@ impl DockerComputeDriver {
             control_processes: Arc::new(Mutex::new(HashMap::new())),
             runtime_failures: Arc::new(Mutex::new(HashMap::new())),
             image_update_gates: Arc::new(image_update::Gates::default()),
+            operations: OperationTracker::default(),
         };
 
         Box::pin(driver.reconcile_runtime_resources_at_startup())
@@ -1128,13 +1133,18 @@ impl DockerComputeDriver {
                 openshell_core::extension_protocol::ExtensionFamily::Compute,
                 "openshell/docker",
                 openshell_core::VERSION,
-                if self.config.workspace_storage == workspace::Storage::Persistent {
-                    vec![
-                        openshell_core::extension_protocol::COMPUTE_UPDATE_SANDBOX_CONFIGURATION
+                {
+                    let mut capabilities = vec![
+                        openshell_core::extension_protocol::COMPUTE_OPERATION_SETTLEMENT
                             .to_string(),
-                    ]
-                } else {
-                    Vec::new()
+                    ];
+                    if self.config.workspace_storage == workspace::Storage::Persistent {
+                        capabilities.push(
+                            openshell_core::extension_protocol::COMPUTE_UPDATE_SANDBOX_CONFIGURATION
+                                .to_string(),
+                        );
+                    }
+                    capabilities
                 },
             )),
         }
@@ -1666,8 +1676,11 @@ impl DockerComputeDriver {
         let sandbox_id = sandbox.id.clone();
         let parent = tracing::Span::current().context();
         let provisioning_span = provisioning_span(&parent, sandbox, &image);
+        // Provisioning outlives the call; settlement must wait for it too.
+        let operation = self.operations.begin(&sandbox.id);
         let task = tokio::spawn(
             async move {
+                let _operation = operation;
                 Box::pin(driver.provision_sandbox(sandbox_for_task)).await;
             }
             .instrument(provisioning_span),
@@ -3496,10 +3509,36 @@ impl openshell_core::compute::ComputeDriver for DockerComputeDriver {
         Status,
     > {
         let span_status = openshell_otel::ErrorStatusGuard::current();
-        let result = Box::pin(self.update_workload_image(&request.into_inner())).await;
+        let request = request.into_inner();
+        let _operation = self.operations.begin(
+            request
+                .preconditions
+                .as_ref()
+                .map_or("", |preconditions| preconditions.sandbox_id.as_str()),
+        );
+        let result = Box::pin(self.update_workload_image(&request)).await;
         span_status.finish(result.map(|()| {
             Response::new(openshell_core::proto::compute::v1::UpdateSandboxConfigurationResponse {})
         }))
+    }
+
+    /// Every resource change this driver makes runs in this process, in a call
+    /// or in provisioning a call started, so work accepted by an exited process
+    /// can no longer change anything. Settlement waits only for this process's
+    /// running work for the sandbox.
+    async fn settle_sandbox_operations(
+        &self,
+        request: Request<openshell_core::proto::compute::v1::SettleSandboxOperationsRequest>,
+    ) -> Result<Response<openshell_core::proto::compute::v1::SettleSandboxOperationsResponse>, Status>
+    {
+        let request = request.into_inner();
+        if request.sandbox_id.is_empty() {
+            return Err(Status::invalid_argument("sandbox_id is required"));
+        }
+        self.operations.settled(&request.sandbox_id).await;
+        Ok(Response::new(
+            openshell_core::proto::compute::v1::SettleSandboxOperationsResponse {},
+        ))
     }
 }
 
@@ -3521,6 +3560,29 @@ impl openshell_core::compute::ComputeDriver for ComputeDriverService {
                 ),
             )
             .await
+    }
+
+    async fn settle_sandbox_operations(
+        &self,
+        request: Request<openshell_core::proto::compute::v1::SettleSandboxOperationsRequest>,
+    ) -> Result<Response<openshell_core::proto::compute::v1::SettleSandboxOperationsResponse>, Status>
+    {
+        self.rpc_tracer
+            .trace(
+                openshell_otel::rpc::SETTLE_SANDBOX_OPERATIONS,
+                openshell_core::compute::ComputeDriver::settle_sandbox_operations(
+                    &self.driver,
+                    request,
+                ),
+            )
+            .await
+    }
+}
+
+#[tonic::async_trait]
+impl openshell_core::proto::compute::v1::compute_driver_operation_settlement_server::ComputeDriverOperationSettlement for ComputeDriverService {
+    async fn settle_sandbox_operations(&self, request: Request<openshell_core::proto::compute::v1::SettleSandboxOperationsRequest>) -> Result<Response<openshell_core::proto::compute::v1::SettleSandboxOperationsResponse>, Status> {
+        openshell_core::compute::ComputeDriver::settle_sandbox_operations(self, request).await
     }
 }
 
@@ -3634,6 +3696,7 @@ impl ComputeDriver for DockerComputeDriver {
             .into_inner()
             .sandbox
             .ok_or_else(|| Status::invalid_argument("sandbox is required"))?;
+        let _operation = self.operations.begin(&sandbox.id);
         self.create_sandbox_inner(&sandbox).await?;
         span_status.finish(Ok(Response::new(CreateSandboxResponse::default())))
     }
@@ -3664,6 +3727,7 @@ impl ComputeDriver for DockerComputeDriver {
         let span_status = openshell_otel::ErrorStatusGuard::current();
         let mut request = request.into_inner();
         require_sandbox_identifier(&request.sandbox_id, &request.name)?;
+        let _operation = self.operations.begin(&request.sandbox_id);
 
         let Some(id) = self
             .resolve_lifecycle_id(&request.sandbox_id, &request.name)
@@ -3703,6 +3767,7 @@ impl ComputeDriver for DockerComputeDriver {
         request: Request<StartSandboxRequest>,
     ) -> Result<Response<StartSandboxResponse>, Status> {
         let request = request.into_inner();
+        let _operation = self.operations.begin(&request.sandbox_id);
         if !Box::pin(Self::start_sandbox(
             self,
             &request.sandbox_id,
@@ -3737,6 +3802,7 @@ impl ComputeDriver for DockerComputeDriver {
         let span_status = openshell_otel::ErrorStatusGuard::current();
         let mut request = request.into_inner();
         require_sandbox_identifier(&request.sandbox_id, &request.name)?;
+        let _operation = self.operations.begin(&request.sandbox_id);
 
         let Some(id) = self
             .resolve_lifecycle_id(&request.sandbox_id, &request.name)
