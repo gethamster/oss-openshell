@@ -788,6 +788,91 @@ async fn duplicate_provider_creates_record_and_replay_their_refusal() {
 }
 
 #[tokio::test]
+async fn provider_delete_refused_in_use_resolves_its_admission_and_replays() {
+    // Foundry, Nov-Dec 2026: an owner retried a delete of a provider still
+    // attached to sandboxes every five minutes with new request IDs, and each
+    // refusal left a permanent unresolved admission.
+    let (_directory, state) = protected_state().await;
+    let workspace_scope = Some(openshell_core::proto::workspace_selector("default"));
+    run(
+        &state,
+        authed_request(CreateProviderRequest {
+            provider: Some(Provider {
+                metadata: Some(meta("in-use-provider")),
+                r#type: "openai".into(),
+                credentials: HashMap::from([("OPENAI_API_KEY".into(), "test-value".into())]),
+                ..Default::default()
+            }),
+            workspace_scope: workspace_scope.clone(),
+            request_id: id(),
+        }),
+    )
+    .await
+    .unwrap();
+    let sandbox = Sandbox {
+        metadata: Some(meta("in-use-sandbox")),
+        spec: Some(SandboxSpec {
+            providers: vec!["in-use-provider".into()],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    state.store.put_message(&sandbox).await.unwrap();
+    let delete = DeleteProviderRequest {
+        name: "in-use-provider".into(),
+        workspace_scope,
+        request_id: id(),
+        ..Default::default()
+    };
+
+    let refused = run(&state, authed_request(delete.clone()))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), Code::FailedPrecondition);
+    assert!(refused.message().contains("in-use-sandbox"), "{refused}");
+    let admissions = state
+        .store
+        .list_by_type_after(OBJECT_TYPE, None, 100)
+        .await
+        .unwrap();
+    for row in &admissions {
+        let admission: Admission = serde_json::from_slice(&row.payload).unwrap();
+        assert!(
+            admission.completed_at_ms.is_some(),
+            "an admission stayed unresolved"
+        );
+        assert!(!row.labels.as_deref().unwrap_or("").contains("unresolved"));
+    }
+
+    // The same request ID replays the refusal even after the sandbox detaches.
+    state
+        .store
+        .delete(Sandbox::object_type(), sandbox.object_id())
+        .await
+        .unwrap();
+    let replayed = run(&state, authed_request(delete.clone()))
+        .await
+        .unwrap_err();
+    assert_eq!(replayed.code(), Code::FailedPrecondition);
+    assert_eq!(
+        replayed.metadata().get("openshell-replayed").unwrap(),
+        "true"
+    );
+    assert!(
+        state
+            .store
+            .get_message_by_name::<Provider>("default", "in-use-provider")
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    let mut retry = delete;
+    retry.request_id = id();
+    run(&state, authed_request(retry)).await.unwrap();
+}
+
+#[tokio::test]
 async fn missing_provider_update_replays_without_changing_a_later_provider() {
     let (_directory, state) = protected_state().await;
     let mut provider = Provider {

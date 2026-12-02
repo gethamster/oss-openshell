@@ -98,6 +98,8 @@ pub(super) enum Success {
 pub(super) enum ProviderRejection {
     AlreadyExists,
     NotFound,
+    /// A provider delete refused because sandboxes still reference it.
+    InUse,
 }
 
 impl ProviderRejection {
@@ -105,6 +107,7 @@ impl ProviderRejection {
         match self {
             Self::AlreadyExists => Status::already_exists("provider already exists"),
             Self::NotFound => Status::not_found("provider not found"),
+            Self::InUse => Status::failed_precondition("provider is attached to sandboxes"),
         }
     }
 }
