@@ -2069,8 +2069,9 @@ impl PodmanComputeDriver {
                 let metadata = crate::isolation::restart_metadata_from_slice(&bundle)?;
                 if metadata.generation != generation.as_str() {
                     return span_status.finish(Err(ComputeDriverError::Precondition(format!(
-                        "Podman sandbox is already running generation {}",
-                        metadata.generation
+                        "Podman sandbox is already running generation {}, not the requested generation {}",
+                        metadata.generation,
+                        generation.as_str()
                     ))));
                 }
                 // The pair already runs this generation. Gateway startup

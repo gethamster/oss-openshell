@@ -2475,8 +2475,9 @@ impl VmDriver {
                     })?;
             if active_generation.trim() != generation.as_str() {
                 return Err(Status::failed_precondition(format!(
-                    "VM sandbox is already running generation {}",
-                    active_generation.trim()
+                    "VM sandbox is already running generation {}, not the requested generation {}",
+                    active_generation.trim(),
+                    generation.as_str()
                 )));
             }
             if launch_authentication.is_empty() {
