@@ -39,8 +39,8 @@ pub(super) fn embedded_migration_sql(version: i64) -> Option<&'static str> {
 }
 
 use super::mutation_admission::{
-    self, ADMISSION_OBJECT_TYPE, AdmissionTx, COUNTER_OBJECT_TYPE, CompletedAdmission, Counter,
-    RECOUNT_STATUS, counter_id,
+    self, ADMISSION_OBJECT_TYPE, AdmissionCursor, AdmissionTx, COUNTER_OBJECT_TYPE,
+    CompletedAdmission, Counter, RECOUNT_STATUS, counter_id,
 };
 use super::{
     DELETE_MANY_BATCH_SIZE, DRAFT_CHUNK_OBJECT_TYPE, EXISTING_IDS_BATCH_SIZE, POLICY_OBJECT_TYPE,
@@ -1315,31 +1315,42 @@ RETURNING resource_version, created_at_ms, updated_at_ms
         &self,
         bucket: Option<&str>,
         cutoff_ms: i64,
+        after: Option<&AdmissionCursor>,
         limit: u32,
     ) -> PersistenceResult<Vec<CompletedAdmission>> {
         // The object type is a literal so the planner can use the partial indexes
-        // from migration 010, whose predicate it must match exactly.
-        let rows: Vec<(String, Vec<u8>)> = match bucket {
+        // from migration 010, whose predicate it must match exactly. Rows are
+        // ordered by (updated_at_ms, id) so a sweep can resume after any page.
+        let after_ms = after.map(|cursor| cursor.updated_at_ms);
+        let after_id = after.map(|cursor| cursor.id.as_str());
+        let rows: Vec<(String, Vec<u8>, i64)> = match bucket {
             None => {
                 sqlx::query_as(
-                    "SELECT id, payload FROM objects
-WHERE object_type = 'mutation_admission_v1' AND resource_version > 1 AND updated_at_ms <= $1
-ORDER BY updated_at_ms LIMIT $2",
+                    "SELECT id, payload, updated_at_ms FROM objects
+WHERE object_type = 'mutation_admission_v1' AND resource_version > 1
+  AND updated_at_ms <= $1
+  AND ($2::BIGINT IS NULL OR updated_at_ms > $2::BIGINT OR (updated_at_ms = $2::BIGINT AND id > $3::TEXT))
+ORDER BY updated_at_ms, id LIMIT $4",
                 )
                 .bind(cutoff_ms)
+                .bind(after_ms)
+                .bind(after_id)
                 .bind(i64::from(limit))
                 .fetch_all(&self.pool)
                 .await
             }
             Some(bucket) => {
                 sqlx::query_as(
-                    "SELECT id, payload FROM objects
+                    "SELECT id, payload, updated_at_ms FROM objects
 WHERE object_type = 'mutation_admission_v1' AND resource_version > 1 AND workspace = $1
   AND updated_at_ms <= $2
-ORDER BY updated_at_ms LIMIT $3",
+  AND ($3::BIGINT IS NULL OR updated_at_ms > $3::BIGINT OR (updated_at_ms = $3::BIGINT AND id > $4::TEXT))
+ORDER BY updated_at_ms, id LIMIT $5",
                 )
                 .bind(bucket)
                 .bind(cutoff_ms)
+                .bind(after_ms)
+                .bind(after_id)
                 .bind(i64::from(limit))
                 .fetch_all(&self.pool)
                 .await
@@ -1348,7 +1359,11 @@ ORDER BY updated_at_ms LIMIT $3",
         .map_err(|e| map_db_error(&e))?;
         Ok(rows
             .into_iter()
-            .map(|(id, payload)| CompletedAdmission { id, payload })
+            .map(|(id, payload, updated_at_ms)| CompletedAdmission {
+                id,
+                payload,
+                updated_at_ms,
+            })
             .collect())
     }
 
