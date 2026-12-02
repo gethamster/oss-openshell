@@ -6287,6 +6287,7 @@ pub(super) async fn handle_delete_provider(
     request: Request<DeleteProviderRequest>,
 ) -> Result<Response<DeleteProviderResponse>, Status> {
     let principal = super::extract_principal(&request)?;
+    let facts = Facts::from_request(&request);
     let req = request.into_inner();
     let authz = authorize_workspace(
         &state.store,
@@ -6314,6 +6315,26 @@ pub(super) async fn handle_delete_provider(
         .map_err(|e| super::persistence_error_to_status(e, "acquire provider mutation lock"))?;
     let name = req.name;
     let provider_profile = provider_profile_for_name(state.store.as_ref(), &workspace, &name).await;
+    // A provider still in use refuses the delete before any change. Record the
+    // refusal so a request-ID admission resolves instead of staying unresolved.
+    if provider_exists(&state.store, &workspace, &name).await? {
+        let blocking_sandboxes = sandboxes_using_provider(&state.store, &workspace, &name).await?;
+        if !blocking_sandboxes.is_empty() {
+            emit_provider_profile_lifecycle(
+                provider_profile.unwrap_or(TelemetryProviderProfile::Custom),
+                LifecycleOperation::Delete,
+                TelemetryOutcome::Failure,
+            );
+            let recorded = facts.reject_provider(ProviderRejection::InUse);
+            if recorded.code() != tonic::Code::FailedPrecondition {
+                return Err(recorded);
+            }
+            return Err(Status::failed_precondition(format!(
+                "provider '{name}' is attached to sandbox(es): {}",
+                blocking_sandboxes.join(", ")
+            )));
+        }
+    }
     let result = delete_provider_record_with_credentials(
         state.store.as_ref(),
         &state.refresh,
