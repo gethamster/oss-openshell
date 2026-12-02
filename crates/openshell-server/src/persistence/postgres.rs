@@ -40,7 +40,7 @@ pub(super) fn embedded_migration_sql(version: i64) -> Option<&'static str> {
 
 use super::mutation_admission::{
     self, ADMISSION_OBJECT_TYPE, AdmissionCursor, AdmissionTx, COUNTER_OBJECT_TYPE,
-    CompletedAdmission, Counter, CounterState, RECOUNT_STATUS, counter_id,
+    CompletedAdmission, Counter, CounterState, RECOUNT_STATUS, UNRESOLVED_LABELS, counter_id,
 };
 use super::{
     DELETE_MANY_BATCH_SIZE, DRAFT_CHUNK_OBJECT_TYPE, EXISTING_IDS_BATCH_SIZE, POLICY_OBJECT_TYPE,
@@ -2645,9 +2645,8 @@ impl AdmissionTx for PgAdmission {
     }
 
     async fn count_unresolved(&mut self, bucket: &str) -> PersistenceResult<i64> {
-        // The literal predicate matches the partial index from migration 011.
         sqlx::query_scalar(
-            "SELECT COUNT(*) FROM objects WHERE object_type = 'mutation_admission_v1' AND resource_version = 1 AND workspace = $1",
+            "SELECT COUNT(*) FROM objects WHERE object_type = 'mutation_admission_v1' AND workspace = $1 AND labels ->> 'openshell.io/admission-state' = 'unresolved'",
         )
             .bind(bucket)
             .fetch_one(&mut *self.0)
@@ -2665,7 +2664,7 @@ impl AdmissionTx for PgAdmission {
     ) -> PersistenceResult<()> {
         sqlx::query(
             "INSERT INTO objects (object_type, id, name, workspace, payload, created_at_ms, updated_at_ms, labels, resource_version)
-VALUES ($1, $2, $3, $4, $5, $6, $6, '{}'::jsonb, 1)",
+VALUES ($1, $2, $3, $4, $5, $6, $6, $7::jsonb, 1)",
         )
         .bind(ADMISSION_OBJECT_TYPE)
         .bind(id)
@@ -2673,6 +2672,7 @@ VALUES ($1, $2, $3, $4, $5, $6, $6, '{}'::jsonb, 1)",
         .bind(bucket)
         .bind(payload)
         .bind(now_ms)
+        .bind(UNRESOLVED_LABELS)
         .execute(&mut *self.0)
         .await
         .map_err(|e| map_db_error(&e))?;

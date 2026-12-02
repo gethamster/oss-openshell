@@ -1096,6 +1096,63 @@ async fn completed_admissions_within_the_replay_window_do_not_refuse_new_work() 
     assert_eq!(replay.metadata().get(REPLAYED_HEADER).unwrap(), "true");
 }
 
+async fn relabel(state: &Arc<ServerState>, id: &str, labels: &str) {
+    let row = state.store.get(OBJECT_TYPE, id).await.unwrap().unwrap();
+    state
+        .store
+        .put_if(
+            OBJECT_TYPE,
+            id,
+            &row.name,
+            &row.workspace,
+            &row.payload,
+            Some(labels),
+            WriteCondition::MatchResourceVersion(row.resource_version),
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn reconciled_and_unlabeled_claims_do_not_count() {
+    // Foundry's gateways hold thousands of outcome-less claims that operators
+    // relabeled when reconciling them, or that gateways which did not label
+    // claims wrote. Only claims labeled `unresolved` count, as before 0.1.11.
+    let mut state = test_server_state().await;
+    Arc::get_mut(&mut state)
+        .unwrap()
+        .config
+        .mutation_admission_limit_per_caller = 2;
+    run(&state, authed_request(create("labels-first")))
+        .await
+        .unwrap();
+    let bucket = caller_bucket(&state).await;
+    let reconciled = [
+        r#"{"openshell.io/admission-state":"legacy-unresolved"}"#,
+        r#"{"openshell.io/admission-state":"quarantined","system.recovery":"orphaned-before-gateway-start"}"#,
+        r#"{"openshell.io/admission-state":"reconciled-already-exists"}"#,
+        "{}",
+    ];
+    for (i, labels) in reconciled.iter().enumerate() {
+        let id = format!("reconciled-{i}");
+        seed_admission(&state, &bucket, &id, false).await;
+        relabel(&state, &id, labels).await;
+    }
+    run(&state, authed_request(create("labels-second")))
+        .await
+        .unwrap();
+
+    seed_admission(&state, &bucket, "labeled-a", false).await;
+    seed_admission(&state, &bucket, "labeled-b", false).await;
+    assert_eq!(
+        run(&state, authed_request(create("labels-third")))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::ResourceExhausted
+    );
+}
+
 #[tokio::test]
 async fn unresolved_admissions_fail_closed_until_reconciled_but_replays_still_work() {
     let state = test_server_state().await;

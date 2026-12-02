@@ -4,8 +4,10 @@
 //! Durable mutation admission accounting shared by both backends.
 //!
 //! The per-caller limit counts only unresolved admissions: claims whose outcome
-//! was never recorded. Completion rewrites an admission exactly once, so
-//! `resource_version = 1` marks it unresolved for every gateway version.
+//! was never recorded. Admission writes [`UNRESOLVED_LABELS`] and completion
+//! clears them, so the limit counts rows labeled `unresolved`. An operator who
+//! reconciles a claim relabels it (for example `legacy-unresolved`), and rows
+//! written by gateway versions that did not label claims are not counted.
 //! Completed admissions stay replayable until the expiry sweeper removes them,
 //! but never refuse new work.
 //!
@@ -27,6 +29,8 @@ pub(super) const RECOUNT_STATUS: &str = "recount";
 /// any status as a recount mark, which only costs them an extra count.
 pub(super) const FULL_STATUS: &str = "full";
 const RECOUNT_INTERVAL_MS: i64 = 60_000;
+/// Labels of an unresolved admission; completion replaces them with none.
+pub(super) const UNRESOLVED_LABELS: &str = r#"{"openshell.io/admission-state":"unresolved"}"#;
 
 pub(super) fn counter_id(bucket: &str) -> String {
     format!("mutation-admission-count:{bucket}")
@@ -95,7 +99,7 @@ impl CounterState {
 /// Backend statements run inside one transaction that holds the bucket lock.
 pub(super) trait AdmissionTx {
     async fn counter(&mut self, bucket: &str) -> PersistenceResult<Option<Counter>>;
-    /// Count the bucket's unresolved admissions (`resource_version = 1`).
+    /// Count the bucket's admissions labeled `unresolved`.
     async fn count_unresolved(&mut self, bucket: &str) -> PersistenceResult<i64>;
     async fn insert(
         &mut self,
