@@ -2644,7 +2644,11 @@ async fn build_compute_runtime(
                     Error::execution(format!("failed to create compute runtime: {error}"))
                 })?
                 .with_supervisor_host(supervisor_host)
-                .with_image_update_driver(image_updates)
+                // The opt-in in-process driver also answers operation
+                // settlement; the runtime uses it only when the driver
+                // advertises that capability.
+                .with_image_update_driver(image_updates.clone())
+                .with_operation_settlement_driver(image_updates)
                 .with_app_endpoint_resolver(app_endpoint_resolver.into_inner()),
                 ComputeDriverInstance::ManagedRemote(_) if supervisor_host.is_some() => {
                     return Err(Error::config(

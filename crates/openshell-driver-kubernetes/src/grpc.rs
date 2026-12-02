@@ -19,6 +19,7 @@ use tonic::{Request, Response, Status};
 
 use crate::KubernetesComputeDriver;
 use crate::WorkspaceMode;
+use crate::operations::OperationTracker;
 
 type ComputeDriverWatchStream =
     Pin<Box<dyn Stream<Item = Result<WatchSandboxesEvent, Status>> + Send + 'static>>;
@@ -30,6 +31,7 @@ type TracedWatchStream = openshell_otel::TracedGrpcStream<ComputeDriverWatchStre
 pub struct ComputeDriverService {
     driver: KubernetesComputeDriver,
     rpc_tracer: openshell_otel::InProcessRpcTracer,
+    operations: OperationTracker,
 }
 
 impl ComputeDriverService {
@@ -38,6 +40,7 @@ impl ComputeDriverService {
         Self {
             driver,
             rpc_tracer: openshell_otel::InProcessRpcTracer::disabled(),
+            operations: OperationTracker::default(),
         }
     }
 
@@ -46,6 +49,7 @@ impl ComputeDriverService {
         Self {
             driver,
             rpc_tracer: openshell_otel::InProcessRpcTracer::enabled(),
+            operations: OperationTracker::default(),
         }
     }
 }
@@ -157,6 +161,7 @@ impl ComputeDriver for ComputeDriverService {
                         .into_inner()
                         .sandbox
                         .ok_or_else(|| Status::invalid_argument("sandbox is required"))?;
+                    let _operation = self.operations.begin(&sandbox.id);
                     let runtime_identity =
                         self.driver.create_sandbox(&sandbox).await.map_err(|e| {
                             Status::from(openshell_core::ComputeDriverError::from(e))
@@ -186,6 +191,7 @@ impl ComputeDriver for ComputeDriverService {
                 if request.sandbox_id.is_empty() {
                     return Err(Status::invalid_argument("sandbox_id is required"));
                 }
+                let _operation = self.operations.begin(&request.sandbox_id);
                 self.driver
                     .stop_sandbox(&request.sandbox_id)
                     .await
@@ -208,6 +214,7 @@ impl ComputeDriver for ComputeDriverService {
                     if request.sandbox_id.is_empty() {
                         return Err(Status::invalid_argument("sandbox_id is required"));
                     }
+                    let _operation = self.operations.begin(&request.sandbox_id);
                     let runtime_identity = Box::pin(self.driver.start_sandbox(
                         &request.sandbox_id,
                         &request.generation_id,
@@ -234,6 +241,7 @@ impl ComputeDriver for ComputeDriverService {
                 if request.sandbox_id.is_empty() {
                     return Err(Status::invalid_argument("sandbox_id is required"));
                 }
+                let _operation = self.operations.begin(&request.sandbox_id);
                 let deleted = self
                     .driver
                     .delete_sandbox(&request.sandbox_id)
@@ -382,8 +390,15 @@ impl openshell_core::compute::ComputeDriver for ComputeDriverService {
     > {
         self.rpc_tracer
             .trace(openshell_otel::rpc::UPDATE_SANDBOX_CONFIGURATION, async {
+                let request = request.into_inner();
+                let sandbox_id = request
+                    .preconditions
+                    .as_ref()
+                    .map(|preconditions| preconditions.sandbox_id.clone())
+                    .unwrap_or_default();
+                let _operation = self.operations.begin(&sandbox_id);
                 self.driver
-                    .update_sandbox_configuration(&request.into_inner())
+                    .update_sandbox_configuration(&request)
                     .await
                     .map_err(|error| {
                         Status::from(openshell_core::ComputeDriverError::from(error))
@@ -394,12 +409,37 @@ impl openshell_core::compute::ComputeDriver for ComputeDriverService {
             })
             .await
     }
+
+    /// Every resource change this driver makes runs in a call of this process,
+    /// so a call accepted by an exited process can no longer change anything.
+    /// Settlement waits only for this process's running calls for the sandbox.
+    async fn settle_sandbox_operations(
+        &self,
+        request: Request<openshell_core::proto::compute::v1::SettleSandboxOperationsRequest>,
+    ) -> Result<Response<openshell_core::proto::compute::v1::SettleSandboxOperationsResponse>, Status>
+    {
+        let request = request.into_inner();
+        if request.sandbox_id.is_empty() {
+            return Err(Status::invalid_argument("sandbox_id is required"));
+        }
+        self.operations.settled(&request.sandbox_id).await;
+        Ok(Response::new(
+            openshell_core::proto::compute::v1::SettleSandboxOperationsResponse {},
+        ))
+    }
 }
 
 #[tonic::async_trait]
 impl openshell_core::proto::compute::v1::compute_driver_configuration_updates_server::ComputeDriverConfigurationUpdates for ComputeDriverService {
     async fn update_sandbox_configuration(&self, request: Request<openshell_core::proto::compute::v1::UpdateSandboxConfigurationRequest>) -> Result<Response<openshell_core::proto::compute::v1::UpdateSandboxConfigurationResponse>, Status> {
         openshell_core::compute::ComputeDriver::update_sandbox_configuration(self, request).await
+    }
+}
+
+#[tonic::async_trait]
+impl openshell_core::proto::compute::v1::compute_driver_operation_settlement_server::ComputeDriverOperationSettlement for ComputeDriverService {
+    async fn settle_sandbox_operations(&self, request: Request<openshell_core::proto::compute::v1::SettleSandboxOperationsRequest>) -> Result<Response<openshell_core::proto::compute::v1::SettleSandboxOperationsResponse>, Status> {
+        openshell_core::compute::ComputeDriver::settle_sandbox_operations(self, request).await
     }
 }
 

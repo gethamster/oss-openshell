@@ -1325,6 +1325,7 @@ impl KubernetesComputeDriver {
                 [
                     openshell_core::extension_protocol::COMPUTE_UPDATE_SANDBOX_CONFIGURATION
                         .to_string(),
+                    openshell_core::extension_protocol::COMPUTE_OPERATION_SETTLEMENT.to_string(),
                 ],
             )),
         })
