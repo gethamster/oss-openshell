@@ -7,6 +7,7 @@ destination. Use Foundry's accepted-main and Source review workflow. Do not push
 branches or tags to GitHub, open GitHub pull requests, or repair or synchronize
 GitHub mirrors unless the user explicitly requests that GitHub action. A GitHub
 `origin` or imported upstream workflow does not authorize GitHub writes.
+Outside contributors follow [CONTRIBUTING.md](CONTRIBUTING.md) and [FORK.md](FORK.md) instead.
 
 This file is the primary instruction surface for agents contributing to OpenShell. It is injected into your context on every interaction — keep that in mind when proposing changes to it.
 
