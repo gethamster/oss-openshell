@@ -253,12 +253,13 @@ Replay rows contain fingerprints, resource references, and explicitly selected
 public diagnostic or scalar outcomes, not credential-bearing response snapshots.
 Completed receipts are limited to 64 KiB. A failure to capture a bounded receipt
 after execution leaves the admission unresolved. Each caller can
-hold at most 1,000 durable admissions across all replicas sharing a database,
-unless the operator sets `mutation_admission_limit_per_caller`. Successful admissions and recorded provider refusals
-count until their replay window ends. At capacity, the gateway
-removes expired successes; if no space remains, it rejects new admissions with
-`RESOURCE_EXHAUSTED`. Existing records remain protected. Unresolved records
-require operator investigation; there is no automatic reset or takeover API.
+hold at most 1,000 unresolved admissions across all replicas sharing a database,
+unless the operator sets `mutation_admission_limit_per_caller`. Successful
+admissions and recorded provider refusals stay replayable until their replay
+window ends but do not count toward the limit. At capacity, the gateway rejects
+new admissions with `RESOURCE_EXHAUSTED`. Existing records remain protected.
+Unresolved records require operator investigation; there is no automatic reset
+or takeover API.
 The gateway also limits detached admission workers to 64 per process and these
 request messages to 4 MiB.
 

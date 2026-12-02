@@ -39,7 +39,7 @@ static IN_MEMORY_DB_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 use super::mutation_admission::{
     self, ADMISSION_OBJECT_TYPE, AdmissionTx, COUNTER_OBJECT_TYPE, CompletedAdmission, Counter,
-    RECOUNT_STATUS, counter_id,
+    CounterState, RECOUNT_STATUS, counter_id,
 };
 use super::{
     DELETE_MANY_BATCH_SIZE, DRAFT_CHUNK_OBJECT_TYPE, EXISTING_IDS_BATCH_SIZE, POLICY_OBJECT_TYPE,
@@ -2318,14 +2318,16 @@ impl AdmissionTx for SqliteAdmission {
         .map_err(|e| map_db_error(&e))?;
         Ok(row.map(|(count, status, updated_at_ms)| Counter {
             count,
-            recount: status.is_some(),
+            state: CounterState::from_status(status.as_deref()),
             updated_at_ms,
         }))
     }
 
-    async fn count(&mut self, bucket: &str) -> PersistenceResult<i64> {
-        sqlx::query_scalar("SELECT COUNT(*) FROM objects WHERE object_type = ?1 AND workspace = ?2")
-            .bind(ADMISSION_OBJECT_TYPE)
+    async fn count_unresolved(&mut self, bucket: &str) -> PersistenceResult<i64> {
+        // The literal predicate matches the partial index from migration 011.
+        sqlx::query_scalar(
+            "SELECT COUNT(*) FROM objects WHERE object_type = 'mutation_admission_v1' AND resource_version = 1 AND workspace = ?1",
+        )
             .bind(bucket)
             .fetch_one(&mut *self.0)
             .await
@@ -2372,7 +2374,7 @@ ON CONFLICT (id) DO UPDATE SET hit_count = excluded.hit_count, status = excluded
         .bind(bucket)
         .bind(now_ms)
         .bind(counter.count)
-        .bind(counter.recount.then_some(RECOUNT_STATUS))
+        .bind(counter.state.status())
         .execute(&mut *self.0)
         .await
         .map_err(|e| map_db_error(&e))?;
