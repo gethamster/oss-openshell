@@ -585,6 +585,7 @@ pub fn test_driver_with_config(config: DockerDriverRuntimeConfig) -> DockerCompu
         control_processes: Arc::new(Mutex::new(HashMap::new())),
         runtime_failures: Arc::new(Mutex::new(HashMap::new())),
         image_update_gates: Arc::new(image_update::Gates::default()),
+        operations: OperationTracker::default(),
     }
 }
 
@@ -608,6 +609,97 @@ fn capabilities_report_static_resource_support() {
         .unwrap();
     assert!(gpu.default_selection_supported);
     assert!(gpu.count_selection_supported);
+}
+
+fn advertises_settlement(driver: &DockerComputeDriver) -> bool {
+    driver
+        .capabilities()
+        .extension
+        .expect("extension metadata")
+        .supported_capabilities
+        .iter()
+        .any(|capability| {
+            capability == openshell_core::extension_protocol::COMPUTE_OPERATION_SETTLEMENT
+        })
+}
+
+#[test]
+fn capabilities_advertise_operation_settlement_for_every_workspace_storage() {
+    let mut config = runtime_config();
+    for storage in [
+        workspace::Storage::Persistent,
+        workspace::Storage::WritableLayer,
+    ] {
+        config.workspace_storage = storage;
+        assert!(advertises_settlement(&test_driver_with_config(
+            config.clone()
+        )));
+    }
+}
+
+fn settle_request(
+    sandbox_id: &str,
+) -> Request<openshell_core::proto::compute::v1::SettleSandboxOperationsRequest> {
+    Request::new(
+        openshell_core::proto::compute::v1::SettleSandboxOperationsRequest {
+            sandbox_id: sandbox_id.to_string(),
+            name: "demo".to_string(),
+        },
+    )
+}
+
+/// After a gateway restart the driver process is new: nothing it runs belongs
+/// to the claim the exited gateway left, so settlement answers at once.
+#[tokio::test]
+async fn a_new_driver_process_settles_at_once() {
+    let driver = test_driver_with_config(runtime_config());
+    tokio::time::timeout(
+        Duration::from_secs(1),
+        openshell_core::compute::ComputeDriver::settle_sandbox_operations(
+            &driver,
+            settle_request("sandbox-1"),
+        ),
+    )
+    .await
+    .expect("no operation is running")
+    .expect("settlement succeeds");
+}
+
+/// Provisioning continues after `CreateSandbox` returns; settlement waits for it.
+#[tokio::test]
+async fn settlement_waits_for_running_provisioning() {
+    let driver = test_driver_with_config(runtime_config());
+    let provisioning = driver.operations.begin("sandbox-1");
+    let settle = tokio::spawn({
+        let driver = driver.clone();
+        async move {
+            openshell_core::compute::ComputeDriver::settle_sandbox_operations(
+                &driver,
+                settle_request("sandbox-1"),
+            )
+            .await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!settle.is_finished(), "provisioning is still running");
+    drop(provisioning);
+    tokio::time::timeout(Duration::from_secs(1), settle)
+        .await
+        .expect("settlement finishes once provisioning ends")
+        .unwrap()
+        .expect("settlement succeeds");
+}
+
+#[tokio::test]
+async fn settlement_requires_a_sandbox_id() {
+    let driver = test_driver_with_config(runtime_config());
+    let error = openshell_core::compute::ComputeDriver::settle_sandbox_operations(
+        &driver,
+        settle_request(""),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::InvalidArgument);
 }
 
 #[tokio::test]

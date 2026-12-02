@@ -4,6 +4,7 @@
 #![allow(clippy::result_large_err)] // gRPC handlers return Result<_, tonic::Status>
 
 use futures::{Stream, StreamExt};
+use openshell_core::compute::operations::OperationTracker;
 use openshell_core::proto::compute::v1::{
     CreateSandboxRequest, CreateSandboxResponse, DeleteSandboxRequest, DeleteSandboxResponse,
     DeleteWorkspaceRequest, DeleteWorkspaceResponse, EnsureWorkspaceRequest,
@@ -28,6 +29,7 @@ type TracedWatchStream = openshell_otel::TracedGrpcStream<ComputeDriverWatchStre
 pub struct ComputeDriverService {
     driver: PodmanComputeDriver,
     rpc_tracer: openshell_otel::InProcessRpcTracer,
+    operations: OperationTracker,
 }
 
 impl ComputeDriverService {
@@ -36,6 +38,7 @@ impl ComputeDriverService {
         Self {
             driver,
             rpc_tracer: openshell_otel::InProcessRpcTracer::disabled(),
+            operations: OperationTracker::default(),
         }
     }
 
@@ -44,12 +47,42 @@ impl ComputeDriverService {
         Self {
             driver,
             rpc_tracer: openshell_otel::InProcessRpcTracer::enabled(),
+            operations: OperationTracker::default(),
         }
     }
 }
 
 #[tonic::async_trait]
-impl openshell_core::compute::ComputeDriver for ComputeDriverService {}
+impl openshell_core::compute::ComputeDriver for ComputeDriverService {
+    /// Every resource change this driver makes runs in a call of this process,
+    /// so a call accepted by an exited process can no longer change anything.
+    /// Settlement waits only for this process's running calls for the sandbox.
+    async fn settle_sandbox_operations(
+        &self,
+        request: Request<openshell_core::proto::compute::v1::SettleSandboxOperationsRequest>,
+    ) -> Result<Response<openshell_core::proto::compute::v1::SettleSandboxOperationsResponse>, Status>
+    {
+        self.rpc_tracer
+            .trace(openshell_otel::rpc::SETTLE_SANDBOX_OPERATIONS, async {
+                let request = request.into_inner();
+                if request.sandbox_id.is_empty() {
+                    return Err(Status::invalid_argument("sandbox_id is required"));
+                }
+                self.operations.settled(&request.sandbox_id).await;
+                Ok(Response::new(
+                    openshell_core::proto::compute::v1::SettleSandboxOperationsResponse {},
+                ))
+            })
+            .await
+    }
+}
+
+#[tonic::async_trait]
+impl openshell_core::proto::compute::v1::compute_driver_operation_settlement_server::ComputeDriverOperationSettlement for ComputeDriverService {
+    async fn settle_sandbox_operations(&self, request: Request<openshell_core::proto::compute::v1::SettleSandboxOperationsRequest>) -> Result<Response<openshell_core::proto::compute::v1::SettleSandboxOperationsResponse>, Status> {
+        openshell_core::compute::ComputeDriver::settle_sandbox_operations(self, request).await
+    }
+}
 
 #[tonic::async_trait]
 impl ComputeDriver for ComputeDriverService {
@@ -150,6 +183,7 @@ impl ComputeDriver for ComputeDriverService {
                     .into_inner()
                     .sandbox
                     .ok_or_else(|| Status::invalid_argument("sandbox is required"))?;
+                let _operation = self.operations.begin(&sandbox.id);
                 Box::pin(self.driver.create_sandbox(&sandbox))
                     .await
                     .map_err(Status::from)?;
@@ -177,6 +211,7 @@ impl ComputeDriver for ComputeDriverService {
                 if request.sandbox_id.is_empty() {
                     return Err(Status::invalid_argument("sandbox_id is required"));
                 }
+                let _operation = self.operations.begin(&request.sandbox_id);
                 self.driver
                     .stop_sandbox(&request.sandbox_id)
                     .await
@@ -197,6 +232,7 @@ impl ComputeDriver for ComputeDriverService {
                     if request.sandbox_id.is_empty() {
                         return Err(Status::invalid_argument("sandbox_id is required"));
                     }
+                    let _operation = self.operations.begin(&request.sandbox_id);
                     self.driver
                         .start_sandbox(
                             &request.sandbox_id,
@@ -222,6 +258,7 @@ impl ComputeDriver for ComputeDriverService {
                 if request.sandbox_id.is_empty() {
                     return Err(Status::invalid_argument("sandbox_id is required"));
                 }
+                let _operation = self.operations.begin(&request.sandbox_id);
                 let deleted = self
                     .driver
                     .delete_sandbox(&request.sandbox_id)
@@ -280,6 +317,7 @@ mod tests {
     use crate::test_utils::{StubResponse, spawn_podman_stub, unique_socket_path};
     use hyper::StatusCode;
     use openshell_core::ComputeDriverError;
+    use openshell_core::proto::compute::v1::SettleSandboxOperationsRequest;
     use std::path::PathBuf;
 
     type TestDriverClient =
@@ -736,6 +774,104 @@ mod tests {
             "DELETE {}",
             api_path(&format!("/libpod/volumes/{volume_name}"))
         )));
+        let _ = std::fs::remove_file(socket_path);
+    }
+
+    fn settle_request(sandbox_id: &str) -> Request<SettleSandboxOperationsRequest> {
+        Request::new(SettleSandboxOperationsRequest {
+            sandbox_id: sandbox_id.to_string(),
+            name: "demo".to_string(),
+        })
+    }
+
+    #[test]
+    fn capabilities_advertise_operation_settlement() {
+        let service = test_service(unique_socket_path("settle-capability"));
+        let capabilities = service.driver.capabilities().expect("capabilities");
+        assert!(
+            capabilities
+                .extension
+                .expect("extension metadata")
+                .supported_capabilities
+                .iter()
+                .any(|capability| capability
+                    == openshell_core::extension_protocol::COMPUTE_OPERATION_SETTLEMENT)
+        );
+    }
+
+    /// After a gateway restart the driver process is new, so a claim the exited
+    /// gateway left pending is settled at once.
+    #[tokio::test]
+    async fn a_new_driver_process_settles_at_once() {
+        let service = test_service(unique_socket_path("settle-new"));
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            openshell_core::compute::ComputeDriver::settle_sandbox_operations(
+                &service,
+                settle_request("sandbox-abc"),
+            ),
+        )
+        .await
+        .expect("no operation is running")
+        .expect("settlement succeeds");
+    }
+
+    #[tokio::test]
+    async fn settlement_waits_for_a_running_lifecycle_call() {
+        let sandbox_id = "sandbox-abc";
+        let volume_name = container::volume_name(sandbox_id);
+        let (socket_path, _request_log, handle) = spawn_podman_stub(
+            "settle-running",
+            vec![
+                StubResponse::new(StatusCode::NOT_FOUND, "")
+                    .with_delay(std::time::Duration::from_millis(500)),
+                StubResponse::new(StatusCode::NOT_FOUND, ""),
+                StubResponse::new(StatusCode::OK, "[]"),
+                StubResponse::new(StatusCode::NOT_FOUND, ""),
+                StubResponse::new(
+                    StatusCode::OK,
+                    serde_json::json!({
+                        "Name": volume_name, "Labels": {container::LABEL_SANDBOX_ID: sandbox_id}
+                    })
+                    .to_string(),
+                ),
+                StubResponse::new(StatusCode::NO_CONTENT, ""),
+            ],
+        );
+        let service = test_service(socket_path.clone());
+        let delete = tokio::spawn({
+            let service = service.clone();
+            async move {
+                ComputeDriver::delete_sandbox(
+                    &service,
+                    Request::new(DeleteSandboxRequest {
+                        sandbox_id: sandbox_id.to_string(),
+                        name: "demo".to_string(),
+                    }),
+                )
+                .await
+            }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let settle = tokio::spawn({
+            let service = service.clone();
+            async move {
+                openshell_core::compute::ComputeDriver::settle_sandbox_operations(
+                    &service,
+                    settle_request(sandbox_id),
+                )
+                .await
+            }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(!settle.is_finished(), "the delete is still running");
+        delete.await.unwrap().expect("delete should succeed");
+        tokio::time::timeout(std::time::Duration::from_secs(1), settle)
+            .await
+            .expect("settlement finishes once the delete returns")
+            .unwrap()
+            .expect("settlement succeeds");
+        handle.await.expect("stub task should finish");
         let _ = std::fs::remove_file(socket_path);
     }
 }

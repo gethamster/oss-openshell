@@ -139,3 +139,46 @@ async fn an_unconfirmed_settlement_keeps_the_claim() {
     assert_eq!(stored(&runtime, sandbox.object_id()).await, before);
     assert_eq!(driver.stop_calls(), 0);
 }
+
+/// A gateway restart while a create is still in the driver: the new process
+/// does not own the claim the exited one left, so it settles it with the
+/// driver and the sandbox can be deleted instead of staying blocked.
+#[tokio::test]
+async fn a_restart_during_a_create_leaves_the_sandbox_deletable() {
+    let driver = ControlledDriver::new();
+    driver.block_create();
+    let exited = settling_runtime(driver.clone()).await;
+    let mut sandbox = sandbox_record("mid-create-id", "mid-create", SandboxPhase::Provisioning);
+    sandbox.status.as_mut().unwrap().provisioning = Some(provisioning_deadline::new_record(
+        openshell_core::time::now_ms(),
+        300_000,
+    ));
+    let request = tokio::spawn({
+        let runtime = exited.clone();
+        let sandbox = sandbox.clone();
+        async move { runtime.create_sandbox(sandbox, None, false).await }
+    });
+    tokio::time::timeout(Duration::from_secs(5), driver.create_started.notified())
+        .await
+        .unwrap();
+    assert!(provisioning(&stored(&exited, sandbox.object_id()).await).driver_operation_pending);
+
+    // The process exits mid-create. A new process on the same store owns none
+    // of the exited process's claims.
+    request.abort();
+    let mut restarted = exited.clone();
+    restarted.owned_operations = Arc::default();
+    restarted
+        .recover_persisted_lifecycle_transitions()
+        .await
+        .unwrap();
+
+    let record = stored(&restarted, sandbox.object_id()).await;
+    assert!(!provisioning(&record).driver_operation_pending);
+    assert!(provisioning(&record).cleanup_completed_time.is_none());
+    assert_eq!(driver.settle_calls.load(Ordering::SeqCst), 1);
+    restarted
+        .delete_sandbox("default", "mid-create")
+        .await
+        .expect("a settled claim no longer blocks deletion");
+}

@@ -3,6 +3,8 @@
 
 //! Opt-in in-process sandbox updates, separate from the baseline driver contract.
 
+pub mod operations;
+
 use crate::proto::compute::v1::compute_driver_server;
 
 /// Optional in-process configuration updater, registered separately by a driver factory.
