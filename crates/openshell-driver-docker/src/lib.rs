@@ -142,6 +142,11 @@ const BOUNDARY_CERTIFICATE_FILE: &str = "boundary-server.crt";
 const BOUNDARY_PRIVATE_KEY_FILE: &str = "boundary-server.key";
 const SUPERVISOR_AUTH_BUNDLE_FILE: &str = "supervisor-auth.json";
 const START_GENERATION_FILE: &str = "start-generation";
+/// Present from an accepted create until its provisioning settles. A driver
+/// restart in between loses the in-memory provisioning task; this marker lets
+/// the gateway's startup recovery resume the create instead of reporting the
+/// sandbox missing.
+const CREATE_PENDING_FILE: &str = "create-pending";
 const HOST_OPEN_SHELL_INTERNAL: &str = "host.openshell.internal";
 const HOST_DOCKER_INTERNAL: &str = "host.docker.internal";
 /// Fixed in-container path for the gateway-owned additional destination trust.
@@ -1657,6 +1662,10 @@ impl DockerComputeDriver {
         }
 
         self.reserve_pending_sandbox(sandbox).await?;
+        if let Err(status) = mark_docker_create_pending(sandbox, &self.config).await {
+            self.clear_pending_sandbox(&sandbox.id).await;
+            return Err(status);
+        }
         let image = sandbox_image(sandbox).unwrap_or_default();
         self.publish_docker_progress(
             &sandbox.id,
@@ -1697,7 +1706,9 @@ impl DockerComputeDriver {
     }
 
     async fn provision_sandbox(&self, sandbox: DriverSandbox) {
-        match Box::pin(self.provision_sandbox_inner(&sandbox)).await {
+        let result = Box::pin(self.provision_sandbox_inner(&sandbox)).await;
+        clear_docker_create_pending(&sandbox.id, &self.config);
+        match result {
             Ok(()) => {
                 self.clear_pending_sandbox(&sandbox.id).await;
                 if let Err(error) = self
@@ -2206,6 +2217,17 @@ impl DockerComputeDriver {
         // Its runtime channel/key resources are not orphans during that gap.
         sandbox_ids.extend(image_update::pending_ids(&self.config)?);
         let running_workloads = running_workload_sandbox_ids(&sandboxes);
+        // A workload container that has run means its create finished making
+        // it; a create marker left by a driver stopped just after that must
+        // not later turn an outside removal into a fresh create.
+        for (sandbox_id, state) in sandboxes.iter().filter_map(|container| {
+            let id = container.labels.as_ref()?.get(LABEL_SANDBOX_ID)?;
+            Some((id, container.state?))
+        }) {
+            if state != ContainerSummaryStateEnum::CREATED {
+                clear_docker_create_pending(sandbox_id, &self.config);
+            }
+        }
 
         let filters = managed_resource_label_filters(&self.config.sandbox_namespace, []);
         let auxiliary = self
@@ -2673,18 +2695,38 @@ impl DockerComputeDriver {
         sandbox_name: &str,
         generation: &openshell_core::sandbox_generation::SandboxGenerationId,
         launch_authentication: &[u8],
-        _durable_sandbox: Option<&DriverSandbox>,
+        durable_sandbox: Option<&DriverSandbox>,
     ) -> Result<bool, Status> {
         self.verify_network_trust()?;
         let Some(container) = self
             .find_managed_container_summary(sandbox_id, sandbox_name)
             .await?
         else {
-            return Ok(false);
+            return Box::pin(self.resume_interrupted_create(
+                sandbox_id,
+                launch_authentication,
+                durable_sandbox,
+                None,
+            ))
+            .await;
         };
         let Some(target) = summary_container_target(&container) else {
             return Ok(false);
         };
+        if container.state == Some(ContainerSummaryStateEnum::CREATED)
+            && docker_create_pending(sandbox_id, &self.config)?
+        {
+            // The create ended after making the workload container and before
+            // starting it, so the container never ran and its boundary files
+            // may be incomplete.
+            return Box::pin(self.resume_interrupted_create(
+                sandbox_id,
+                launch_authentication,
+                durable_sandbox,
+                Some(&target),
+            ))
+            .await;
+        }
         let inspected = self
             .docker
             .inspect_container(&target, None)
@@ -2849,6 +2891,72 @@ impl DockerComputeDriver {
             .await?;
         self.ensure_control_process_for_container(&container)
             .await?;
+        Ok(true)
+    }
+
+    /// Resume a create whose provisioning task ended with an earlier driver
+    /// process, before it made the workload container. The gateway already
+    /// reported the create as accepted, so treat its startup `StartSandbox`
+    /// as the create again, rebuilt from the gateway's durable record and the
+    /// fresh launch credentials. Returns `Ok(false)` when no create was left
+    /// unfinished, so a container removed outside the gateway stays missing.
+    async fn resume_interrupted_create(
+        &self,
+        sandbox_id: &str,
+        launch_authentication: &[u8],
+        durable_sandbox: Option<&DriverSandbox>,
+        unstarted_container: Option<&str>,
+    ) -> Result<bool, Status> {
+        if !docker_create_pending(sandbox_id, &self.config)? {
+            return Ok(false);
+        }
+        if self.pending.lock().await.contains_key(sandbox_id) {
+            // This driver process is still provisioning it.
+            return Ok(true);
+        }
+        let Some(durable) = durable_sandbox.filter(|sandbox| sandbox.id == sandbox_id) else {
+            return Err(Status::failed_precondition(
+                "an interrupted Docker sandbox create needs the gateway's sandbox record to resume",
+            ));
+        };
+        let resumed = resumed_create_input(durable, launch_authentication)?;
+        if std::fs::symlink_metadata(workspace::record_path(sandbox_id, &self.config)?).is_ok() {
+            // The interrupted attempt got as far as a persistent workspace.
+            // Never discard one on an inference.
+            warn!(sandbox_id = %sandbox_id, "Not resuming an interrupted Docker sandbox create that already recorded a workspace");
+            if unstarted_container.is_some() {
+                return Err(Status::failed_precondition(
+                    "an interrupted Docker sandbox create already recorded a persistent workspace; delete the sandbox and create it again",
+                ));
+            }
+            return Ok(false);
+        }
+        info!(sandbox_id = %sandbox_id, "Resuming an interrupted Docker sandbox create");
+        // The never-started container, runtime volumes and auxiliaries are
+        // disposable and rebuilt by the create; remove any the interrupted
+        // attempt left.
+        if let Some(container) = unstarted_container {
+            self.docker
+                .remove_container(
+                    container,
+                    Some(RemoveContainerOptionsBuilder::default().force(true).build()),
+                )
+                .await
+                .or_else(|error| {
+                    if is_not_found_error(&error) {
+                        Ok(())
+                    } else {
+                        Err(error)
+                    }
+                })
+                .map_err(|error| {
+                    internal_status("remove unstarted Docker sandbox container", error)
+                })?;
+        }
+        self.remove_auxiliary_containers_for_sandbox(sandbox_id)
+            .await?;
+        remove_docker_channel_volume_by_id(&self.docker, sandbox_id, &self.config).await?;
+        Box::pin(self.create_sandbox_inner(&resumed)).await?;
         Ok(true)
     }
 
@@ -4688,6 +4796,78 @@ async fn write_sandbox_token_file(
         ))
     })?;
     Ok(true)
+}
+
+fn docker_create_pending_path(
+    sandbox_id: &str,
+    config: &DockerDriverRuntimeConfig,
+) -> Result<PathBuf, Status> {
+    Ok(docker_boundary_state_dir_by_id(sandbox_id, config)?.join(CREATE_PENDING_FILE))
+}
+
+async fn mark_docker_create_pending(
+    sandbox: &DriverSandbox,
+    config: &DockerDriverRuntimeConfig,
+) -> Result<(), Status> {
+    prepare_docker_boundary_state_dir(sandbox, config)?;
+    write_docker_boundary_file(
+        &docker_create_pending_path(&sandbox.id, config)?,
+        sandbox.id.as_bytes(),
+    )
+    .await
+}
+
+fn docker_create_pending(
+    sandbox_id: &str,
+    config: &DockerDriverRuntimeConfig,
+) -> Result<bool, Status> {
+    let path = docker_create_pending_path(sandbox_id, config)?;
+    match std::fs::symlink_metadata(&path) {
+        Ok(metadata) => Ok(metadata.is_file()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(Status::failed_precondition(format!(
+            "read Docker sandbox create marker {}: {error}",
+            path.display()
+        ))),
+    }
+}
+
+fn clear_docker_create_pending(sandbox_id: &str, config: &DockerDriverRuntimeConfig) {
+    let Ok(path) = docker_create_pending_path(sandbox_id, config) else {
+        return;
+    };
+    if let Err(error) = std::fs::remove_file(&path)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        warn!(%sandbox_id, path = %path.display(), %error, "Failed to remove Docker sandbox create marker");
+    }
+}
+
+/// Rebuild create input from the gateway's durable record. That record never
+/// carries secrets; the launch credentials the start request brings supply
+/// both the launch bundle and the gateway token the sandbox token file holds.
+fn resumed_create_input(
+    durable: &DriverSandbox,
+    launch_authentication: &[u8],
+) -> Result<DriverSandbox, Status> {
+    if launch_authentication.is_empty() {
+        return Err(Status::failed_precondition(
+            "an interrupted Docker sandbox create needs fresh launch credentials to resume",
+        ));
+    }
+    let authentication = decode_docker_launch_authentication(launch_authentication)?;
+    let mut resumed = durable.clone();
+    let spec = resumed
+        .spec
+        .as_mut()
+        .ok_or_else(|| Status::failed_precondition("sandbox spec is required"))?;
+    spec.launch_authentication = launch_authentication.to_vec();
+    spec.sandbox_token = authentication
+        .supervisor
+        .gateway_token
+        .expose_secret()
+        .to_string();
+    Ok(resumed)
 }
 
 fn prepare_docker_boundary_state_dir(
