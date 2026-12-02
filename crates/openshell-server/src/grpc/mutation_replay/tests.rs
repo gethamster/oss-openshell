@@ -1251,13 +1251,44 @@ async fn age_success(state: &Arc<ServerState>, req: &CreateWorkspaceRequest, age
 
 #[tokio::test]
 async fn expiry_sweeper_pages_past_completed_versions_without_an_outcome() {
-    // An operator repair once raised the version of claims that never recorded
-    // an outcome. They are listed but never expire; as the oldest rows they
-    // filled the first page, and every sweep stopped there (Foundry, Dec 2026).
     let state = test_server_state().await;
+    exercise_sweeper_paging(&state, 2, 1).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database in OPENSHELL_REPLAY_TEST_DATABASE_URL"]
+async fn postgres_expiry_sweeper_pages_past_a_full_page_without_an_outcome() {
+    let url = std::env::var("OPENSHELL_REPLAY_TEST_DATABASE_URL")
+        .expect("disposable PostgreSQL database URL");
+    assert!(url.starts_with("postgres"));
+    let schema = format!("replay_{}", uuid::Uuid::new_v4().simple());
+    let pool = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+        .execute(&pool)
+        .await
+        .unwrap();
+    let mut scoped = url::Url::parse(&url).unwrap();
+    scoped
+        .query_pairs_mut()
+        .append_pair("options", &format!("-csearch_path={schema}"));
+    let state = state_for(Store::connect(scoped.as_str()).await.unwrap()).await;
+    // More such rows than one production page, as on Foundry.
+    exercise_sweeper_paging(&state, SWEEP_BATCH as usize + 5, SWEEP_BATCH).await;
+    drop(state);
+    // Only the randomly named schema owned by this test is removed.
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&pool)
+        .await
+        .unwrap();
+}
+
+/// An operator repair once raised the version of claims that never recorded an
+/// outcome. They are listed but never expire; as the oldest rows they filled the
+/// first page, and every sweep stopped there (Foundry, Dec 2026).
+async fn exercise_sweeper_paging(state: &Arc<ServerState>, stale_rows: usize, batch: u32) {
     let window_ms = replay_window_ms(&state.config);
     let expired = create("sweep-behind-stale");
-    run(&state, authed_request(expired.clone())).await.unwrap();
+    run(state, authed_request(expired.clone())).await.unwrap();
     let bucket = state
         .store
         .list_by_type_after(OBJECT_TYPE, None, 1)
@@ -1276,16 +1307,11 @@ async fn expiry_sweeper_pages_past_completed_versions_without_an_outcome() {
         completed_at_ms: None,
     };
     let payload = serde_json::to_vec(&unresolved).unwrap();
-    for id in ["stale-a", "stale-b"] {
+    for index in 0..stale_rows {
+        let id = format!("stale_rows-{index:05}");
         let created = state
             .store
-            .create_mutation_admission(
-                id,
-                id,
-                &bucket,
-                &payload,
-                state.config.mutation_admission_limit_per_caller,
-            )
+            .create_mutation_admission(&id, &id, &bucket, &payload, u32::MAX)
             .await
             .unwrap()
             .unwrap();
@@ -1293,8 +1319,8 @@ async fn expiry_sweeper_pages_past_completed_versions_without_an_outcome() {
             .store
             .put_if(
                 OBJECT_TYPE,
-                id,
-                id,
+                &id,
+                &id,
                 &bucket,
                 &payload,
                 None,
@@ -1302,17 +1328,17 @@ async fn expiry_sweeper_pages_past_completed_versions_without_an_outcome() {
             )
             .await
             .unwrap();
-        state.store.backdate(id, 0).await.unwrap();
+        state.store.backdate(&id, 0).await.unwrap();
     }
-    age_success(&state, &expired, window_ms + 1).await;
+    age_success(state, &expired, window_ms + 1).await;
 
     assert!(
-        sweep_expired_in_pages(&state.store, None, window_ms, 1)
+        sweep_expired_in_pages(&state.store, None, window_ms, batch)
             .await
             .unwrap()
     );
     assert!(
-        !sweep_expired_in_pages(&state.store, Some(&bucket), window_ms, 1)
+        !sweep_expired_in_pages(&state.store, Some(&bucket), window_ms, batch)
             .await
             .unwrap()
     );
@@ -1322,7 +1348,7 @@ async fn expiry_sweeper_pages_past_completed_versions_without_an_outcome() {
             .count_in_workspace(OBJECT_TYPE, &bucket)
             .await
             .unwrap(),
-        2
+        stale_rows as u64
     );
 }
 
