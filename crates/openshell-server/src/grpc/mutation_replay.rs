@@ -37,7 +37,8 @@ use crate::auth::workspace_authz::{
     MinWorkspaceRole, authorize_workspace, require_platform_admin, selected_workspace_name,
 };
 use crate::persistence::{
-    ObjectType, PersistenceError, SetResourceVersion, Store, WriteCondition, current_time_ms,
+    CompletedAdmission, ObjectType, PersistenceError, SetResourceVersion, Store, WriteCondition,
+    current_time_ms,
 };
 
 /// Response header marking an answer served from a stored result.
@@ -493,14 +494,33 @@ async fn sweep_expired(
     bucket: Option<&str>,
     window_ms: i64,
 ) -> Result<bool, Status> {
+    sweep_expired_in_pages(store, bucket, window_ms, SWEEP_BATCH).await
+}
+
+async fn sweep_expired_in_pages(
+    store: &Store,
+    bucket: Option<&str>,
+    window_ms: i64,
+    batch: u32,
+) -> Result<bool, Status> {
     let now = current_time_ms();
     let mut removed = false;
+    let mut after = None;
     loop {
         let rows = store
-            .list_completed_mutation_admissions(bucket, now.saturating_sub(window_ms), SWEEP_BATCH)
+            .list_completed_mutation_admissions(
+                bucket,
+                now.saturating_sub(window_ms),
+                after.as_ref(),
+                batch,
+            )
             .await
             .map_err(storage_error)?;
-        let full_page = rows.len() == SWEEP_BATCH as usize;
+        let full_page = rows.len() == batch as usize;
+        // A row can be listed yet not expire (no recorded outcome under a
+        // completed version). Resume after the page, or such rows at the head
+        // of the order would stop every sweep before any expired admission.
+        after = rows.last().map(CompletedAdmission::cursor);
         // Completed admissions never change again, so deleting by ID is safe.
         let expired: Vec<String> = rows
             .into_iter()
@@ -515,14 +535,13 @@ async fn sweep_expired(
             })
             .map(|row| row.id)
             .collect();
-        if expired.is_empty() {
-            return Ok(removed);
+        if !expired.is_empty() {
+            removed |= store
+                .delete_mutation_admissions(&expired)
+                .await
+                .map_err(storage_error)?
+                > 0;
         }
-        removed |= store
-            .delete_mutation_admissions(&expired)
-            .await
-            .map_err(storage_error)?
-            > 0;
         if !full_page {
             return Ok(removed);
         }

@@ -1193,6 +1193,83 @@ async fn age_success(state: &Arc<ServerState>, req: &CreateWorkspaceRequest, age
 }
 
 #[tokio::test]
+async fn expiry_sweeper_pages_past_completed_versions_without_an_outcome() {
+    // An operator repair once raised the version of claims that never recorded
+    // an outcome. They are listed but never expire; as the oldest rows they
+    // filled the first page, and every sweep stopped there (Foundry, Dec 2026).
+    let state = test_server_state().await;
+    let window_ms = replay_window_ms(&state.config);
+    let expired = create("sweep-behind-stale");
+    run(&state, authed_request(expired.clone())).await.unwrap();
+    let bucket = state
+        .store
+        .list_by_type_after(OBJECT_TYPE, None, 1)
+        .await
+        .unwrap()
+        .remove(0)
+        .workspace;
+    let unresolved = Admission {
+        protection: None,
+        format_version: 1,
+        payload_hash: "unused".into(),
+        workspace_id: None,
+        target_id: None,
+        success: None,
+        provider_rejection: None,
+        completed_at_ms: None,
+    };
+    let payload = serde_json::to_vec(&unresolved).unwrap();
+    for id in ["stale-a", "stale-b"] {
+        let created = state
+            .store
+            .create_mutation_admission(
+                id,
+                id,
+                &bucket,
+                &payload,
+                state.config.mutation_admission_limit_per_caller,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        state
+            .store
+            .put_if(
+                OBJECT_TYPE,
+                id,
+                id,
+                &bucket,
+                &payload,
+                None,
+                WriteCondition::MatchResourceVersion(created.resource_version),
+            )
+            .await
+            .unwrap();
+        state.store.backdate(id, 0).await.unwrap();
+    }
+    age_success(&state, &expired, window_ms + 1).await;
+
+    assert!(
+        sweep_expired_in_pages(&state.store, None, window_ms, 1)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !sweep_expired_in_pages(&state.store, Some(&bucket), window_ms, 1)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        state
+            .store
+            .count_in_workspace(OBJECT_TYPE, &bucket)
+            .await
+            .unwrap(),
+        2
+    );
+}
+
+#[tokio::test]
 async fn expiry_sweeper_removes_only_expired_successes() {
     let state = test_server_state().await;
     let window_ms = replay_window_ms(&state.config);

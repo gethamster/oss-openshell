@@ -19,6 +19,7 @@ pub use crate::storage_proto::{
     StoredDraftChunk as DraftChunkRecord, StoredPolicyRevision as PolicyRecord,
 };
 pub use mutation_admission::ADMISSION_OBJECT_TYPE as MUTATION_ADMISSION_OBJECT_TYPE;
+pub use mutation_admission::CompletedAdmission;
 
 use openshell_core::{Error as CoreError, Result as CoreResult};
 use prost::Message;
@@ -860,7 +861,8 @@ impl Store {
     }
 
     /// List completed mutation admissions last written at or before
-    /// `cutoff_ms`, oldest first, optionally for one bucket. Admissions are
+    /// `cutoff_ms`, oldest first, after `after` when given, optionally for one
+    /// bucket. Admissions are
     /// rewritten only once, on completion, so `resource_version > 1` marks them
     /// for every gateway version.
     #[tracing::instrument(
@@ -873,9 +875,12 @@ impl Store {
         &self,
         bucket: Option<&str>,
         cutoff_ms: i64,
+        after: Option<&mutation_admission::AdmissionCursor>,
         limit: u32,
-    ) -> PersistenceResult<Vec<mutation_admission::CompletedAdmission>> {
-        store_dispatch_traced!(self.list_completed_mutation_admissions(bucket, cutoff_ms, limit))
+    ) -> PersistenceResult<Vec<CompletedAdmission>> {
+        store_dispatch_traced!(
+            self.list_completed_mutation_admissions(bucket, cutoff_ms, after, limit)
+        )
     }
 
     /// Delete mutation admissions by id and mark their buckets for recount.

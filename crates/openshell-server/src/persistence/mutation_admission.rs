@@ -36,6 +36,24 @@ pub(super) fn counter_id(bucket: &str) -> String {
 pub struct CompletedAdmission {
     pub id: String,
     pub payload: Vec<u8>,
+    pub updated_at_ms: i64,
+}
+
+/// Position after the last completed admission a sweep has read, so a page
+/// holding no expirable admission does not stop the sweep at that page.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdmissionCursor {
+    pub updated_at_ms: i64,
+    pub id: String,
+}
+
+impl CompletedAdmission {
+    pub fn cursor(&self) -> AdmissionCursor {
+        AdmissionCursor {
+            updated_at_ms: self.updated_at_ms,
+            id: self.id.clone(),
+        }
+    }
 }
 
 /// A counter row stores `count` in the `hit_count` column and its state in
