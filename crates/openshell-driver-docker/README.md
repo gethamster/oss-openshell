@@ -218,6 +218,14 @@ or driver restart: the driver keeps its supervisor companion, which reconnects
 to the gateway, and watches it again instead of creating a new one. The
 workload accepts only the supervisor process it pinned at launch.
 
+Create returns once the sandbox is accepted; image preparation and container
+creation continue in the driver process. A `create-pending` marker in the
+sandbox's private state directory records that work until it settles. When a
+gateway or driver restart ends it before the workload container exists, the
+gateway's startup `StartSandbox` resumes the create from the gateway's durable
+record and fresh launch credentials. A create that already recorded a
+persistent workspace is not resumed, so no workspace is discarded.
+
 Delete force-removes both containers, the driver-owned runtime volumes, and the
 host-private runtime descriptor. Missing or altered descriptor and channel resources
 fail closed; the driver does not run an older combined-supervisor layout.

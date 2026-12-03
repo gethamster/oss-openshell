@@ -4851,3 +4851,151 @@ fn driver_restart_keeps_only_supervisors_of_running_workloads() {
         ));
     }
 }
+
+fn interrupted_create_sandbox() -> DriverSandbox {
+    let mut sandbox = test_sandbox();
+    sandbox.id = format!("interrupted-{}", openshell_core::SandboxSessionId::new());
+    // The gateway's durable record never carries secrets.
+    if let Some(spec) = sandbox.spec.as_mut() {
+        spec.sandbox_token.clear();
+        spec.launch_authentication.clear();
+    }
+    sandbox
+}
+
+#[tokio::test]
+async fn start_without_an_interrupted_create_reports_the_sandbox_missing() {
+    let config = runtime_config();
+    let sandbox = interrupted_create_sandbox();
+    let resumed = test_driver_with_config(config)
+        .resume_interrupted_create(
+            &sandbox.id,
+            &test_launch_authentication(),
+            Some(&sandbox),
+            None,
+        )
+        .await
+        .expect("no marker needs no Docker call");
+    assert!(
+        !resumed,
+        "a container removed outside OpenShell stays missing"
+    );
+}
+
+#[tokio::test]
+async fn start_keeps_a_create_this_driver_is_still_provisioning() {
+    let config = runtime_config();
+    let sandbox = interrupted_create_sandbox();
+    mark_docker_create_pending(&sandbox, &config).await.unwrap();
+    let driver = test_driver_with_config(config.clone());
+    driver.reserve_pending_sandbox(&sandbox).await.unwrap();
+    let resumed = driver
+        .resume_interrupted_create(
+            &sandbox.id,
+            &test_launch_authentication(),
+            Some(&sandbox),
+            None,
+        )
+        .await
+        .expect("an in-process create needs no Docker call");
+    assert!(resumed);
+    cleanup_docker_boundary_state(&sandbox, &config);
+}
+
+#[tokio::test]
+async fn interrupted_create_needs_the_gateway_record_to_resume() {
+    let config = runtime_config();
+    let sandbox = interrupted_create_sandbox();
+    mark_docker_create_pending(&sandbox, &config).await.unwrap();
+    let error = test_driver_with_config(config.clone())
+        .resume_interrupted_create(&sandbox.id, &test_launch_authentication(), None, None)
+        .await
+        .expect_err("resuming without the durable record must fail");
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+    cleanup_docker_boundary_state(&sandbox, &config);
+}
+
+#[tokio::test]
+async fn interrupted_create_with_a_recorded_workspace_is_not_resumed() {
+    let config = runtime_config();
+    let sandbox = interrupted_create_sandbox();
+    mark_docker_create_pending(&sandbox, &config).await.unwrap();
+    fs::write(workspace::record_path(&sandbox.id, &config).unwrap(), b"{}").unwrap();
+    let resumed = test_driver_with_config(config.clone())
+        .resume_interrupted_create(
+            &sandbox.id,
+            &test_launch_authentication(),
+            Some(&sandbox),
+            None,
+        )
+        .await
+        .expect("a recorded workspace is decided before any Docker call");
+    assert!(
+        !resumed,
+        "a workspace that may hold data is never discarded"
+    );
+    cleanup_docker_boundary_state(&sandbox, &config);
+}
+
+#[tokio::test]
+async fn create_marker_lasts_until_provisioning_settles() {
+    let config = runtime_config();
+    let sandbox = interrupted_create_sandbox();
+    assert!(!docker_create_pending(&sandbox.id, &config).unwrap());
+    mark_docker_create_pending(&sandbox, &config).await.unwrap();
+    assert!(docker_create_pending(&sandbox.id, &config).unwrap());
+    clear_docker_create_pending(&sandbox.id, &config);
+    assert!(!docker_create_pending(&sandbox.id, &config).unwrap());
+    cleanup_docker_boundary_state(&sandbox, &config);
+}
+
+#[test]
+fn resumed_create_takes_secrets_only_from_the_fresh_launch_credentials() {
+    let durable = interrupted_create_sandbox();
+    let encoded = test_launch_authentication();
+    let resumed = resumed_create_input(&durable, &encoded).unwrap();
+    let authentication: SandboxLaunchAuthentication = serde_json::from_slice(&encoded).unwrap();
+    let spec = resumed.spec.as_ref().unwrap();
+    assert_eq!(spec.launch_authentication, encoded);
+    assert_eq!(
+        spec.sandbox_token,
+        authentication.supervisor.gateway_token.expose_secret()
+    );
+    assert_eq!(resumed.id, durable.id);
+    assert_eq!(
+        spec.template.as_ref().map(|template| &template.image),
+        durable
+            .spec
+            .as_ref()
+            .unwrap()
+            .template
+            .as_ref()
+            .map(|template| &template.image)
+    );
+    DockerComputeDriver::validate_sandbox_auth(&resumed).unwrap();
+    assert_eq!(
+        resumed_create_input(&durable, &[])
+            .expect_err("credentials are required")
+            .code(),
+        tonic::Code::FailedPrecondition
+    );
+}
+
+#[tokio::test]
+async fn unstarted_container_with_a_recorded_workspace_fails_closed() {
+    let config = runtime_config();
+    let sandbox = interrupted_create_sandbox();
+    mark_docker_create_pending(&sandbox, &config).await.unwrap();
+    fs::write(workspace::record_path(&sandbox.id, &config).unwrap(), b"{}").unwrap();
+    let error = test_driver_with_config(config.clone())
+        .resume_interrupted_create(
+            &sandbox.id,
+            &test_launch_authentication(),
+            Some(&sandbox),
+            Some("unstarted-container"),
+        )
+        .await
+        .expect_err("the container is kept and the start refused before any Docker call");
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+    cleanup_docker_boundary_state(&sandbox, &config);
+}
