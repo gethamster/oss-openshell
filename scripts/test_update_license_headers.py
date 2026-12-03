@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-FileCopyrightText: Copyright (c) 2026 Wheel Go Fast Ltd. (Hamster)
+# SPDX-FileCopyrightText: Copyright (c) 2026 Wheel Go Fast, Inc. (Hamster)
 # SPDX-License-Identifier: Apache-2.0
 
 """Keep the SPDX gate strict while recognizing the fork's copyright owner."""
@@ -17,6 +17,7 @@ class LicenseHeaderTests(unittest.TestCase):
     def test_recognized_owners_require_apache(self):
         for owner in (
             "NVIDIA CORPORATION & AFFILIATES. All rights reserved.",
+            "Wheel Go Fast, Inc. (Hamster)",
             "Wheel Go Fast Ltd. (Hamster)",
             "Hamster",
             "Hamster. All rights reserved.",
