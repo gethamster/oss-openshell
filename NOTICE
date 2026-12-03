@@ -1,5 +1,5 @@
 OpenShell (Hamster fork)
-Copyright 2026 Wheel Go Fast Ltd. (Hamster).
+Copyright 2026 Wheel Go Fast, Inc. (Hamster).
 
 This repository is Hamster's fork of OpenShell
 (https://github.com/ai-openshell/openshell, formerly NVIDIA/OpenShell).
@@ -10,7 +10,7 @@ Licensed under the Apache License, Version 2.0 (see LICENSE-UPSTREAM).
 
 Hamster has modified files in this repository. The Git history records each
 change and its author. Upstream copyright and licence headers are kept in the
-files that carry them; files Hamster added are Copyright 2026 Wheel Go Fast Ltd.
+files that carry them; files Hamster added are Copyright 2026 Wheel Go Fast, Inc.
 (Hamster) and are
 licensed under the Apache License, Version 2.0 (see LICENSE).
 

@@ -1,6 +1,6 @@
 #!/bin/sh
 
-# SPDX-FileCopyrightText: Copyright (c) 2026 Wheel Go Fast Ltd. (Hamster)
+# SPDX-FileCopyrightText: Copyright (c) 2026 Wheel Go Fast, Inc. (Hamster)
 # SPDX-License-Identifier: Apache-2.0
 
 # Run a cargo command over persistent Dagger cache volumes without ever reusing

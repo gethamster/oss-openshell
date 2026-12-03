@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 Wheel Go Fast Ltd. (Hamster)
+// SPDX-FileCopyrightText: Copyright (c) 2026 Wheel Go Fast, Inc. (Hamster)
 // SPDX-License-Identifier: Apache-2.0
 
 //! Cursor renews CLI credentials by re-exchanging the user API key. Neither
