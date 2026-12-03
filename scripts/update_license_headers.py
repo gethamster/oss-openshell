@@ -29,9 +29,7 @@ from pathlib import Path
 # Configuration
 # ---------------------------------------------------------------------------
 
-COPYRIGHT_TEXT = (
-    "Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved."
-)
+COPYRIGHT_TEXT = "Copyright (c) 2026 Wheel Go Fast, Inc. (Hamster)"
 LICENSE_ID = "Apache-2.0"
 
 # Map file extensions to their line-comment prefix.
