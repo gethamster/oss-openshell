@@ -54,8 +54,8 @@ become current CI behavior until the corresponding workflows implement them.
 
 `pull_request` runs from forks get a read-only token and no secrets, so they cannot post statuses. `Required CI Gates` runs from the base repository (`pull_request_target` and `workflow_run`), never checks out PR code, and posts the required `OpenShell / ...` statuses on the PR head SHA. E2E suites are opt-in because they are more expensive.
 
-On the `gethamster/oss-openshell` fork no workflow posts an `OpenShell / ...`
-status on a pull request. Run the local checks for
+On the `gethamster/oss-openshell` fork no workflow posts the required
+`OpenShell / ...` statuses on a pull request. Run the local checks for
 the code you changed (see [Making a change](CONTRIBUTING.md#making-a-change)). A
 maintainer reviews each change in Hamster's Foundry before it lands on `main`.
 
