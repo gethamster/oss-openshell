@@ -194,7 +194,6 @@ pub struct BootstrapArchivesInput<'a> {
     pub runtime_initiated: bool,
     pub sandbox_id: &'a str,
     pub container_id: &'a str,
-    pub generation: &'a str,
     pub host_gateway_ip: std::net::IpAddr,
     pub identity: &'a ResolvedWorkloadIdentity,
     pub allow_extra_supplementary_groups: bool,
@@ -211,7 +210,6 @@ pub fn bootstrap_archives(
         runtime_initiated,
         sandbox_id,
         container_id,
-        generation,
         host_gateway_ip,
         identity,
         allow_extra_supplementary_groups,
@@ -290,7 +288,7 @@ pub fn bootstrap_archives(
     };
     let runtime_descriptor = SandboxRuntimeDescriptor {
         boundary_id: sandbox_id.into(),
-        generation: runtime_generation,
+        generation: runtime_generation.clone(),
         session_id,
         transport: if runtime_initiated {
             SandboxTransport::RuntimeInitiatedUnix {
@@ -336,9 +334,12 @@ pub fn bootstrap_archives(
         AUTH_BUNDLE_PATH,
         &serde_json::to_vec(&launch_authentication.supervisor).map_err(invalid)?,
     )?;
+    // Startup recovery compares this generation with the one the gateway
+    // persisted. Take it from the gateway-signed launch credentials, the same
+    // value the supervisor serves, so a running pair is recognised as current.
     let restart_metadata = RestartMetadata {
         runtime_initiated,
-        generation: generation.to_string(),
+        generation: runtime_generation,
         workload_identity: identity.clone(),
         child_env,
     };
@@ -366,6 +367,20 @@ pub fn bootstrap_archives(
 
 pub fn restart_metadata_from_slice(bytes: &[u8]) -> Result<RestartMetadata, ComputeDriverError> {
     serde_json::from_slice(bytes).map_err(invalid)
+}
+
+/// The generation a running supervisor serves, read from its runtime
+/// descriptor. Every launch writes it from the gateway-signed credentials, so
+/// it is authoritative even for pairs whose restart metadata predates that
+/// rule.
+pub fn served_generation_from_descriptor(bytes: &[u8]) -> Result<String, ComputeDriverError> {
+    #[derive(Deserialize)]
+    struct Served {
+        generation: String,
+    }
+    serde_json::from_slice::<Served>(bytes)
+        .map(|served| served.generation)
+        .map_err(invalid)
 }
 
 struct Archive<'a> {
@@ -557,7 +572,6 @@ mod tests {
             runtime_initiated: false,
             sandbox_id: "sandbox",
             container_id: "container",
-            generation: "generation-1",
             host_gateway_ip: "127.0.0.1".parse().unwrap(),
             identity: &identity,
             allow_extra_supplementary_groups: false,
@@ -628,6 +642,21 @@ mod tests {
         .unwrap();
         assert_eq!(restart_metadata.workload_identity, identity);
         assert_eq!(restart_metadata.child_env, child_env);
+        // Startup recovery requests the gateway's generation; both records
+        // must carry that value, never a driver-minted one.
+        assert_eq!(restart_metadata.generation, "generation-1");
+        assert_eq!(runtime_descriptor.generation, "generation-1");
+        assert_eq!(
+            served_generation_from_descriptor(
+                supervisor
+                    .get(&PathBuf::from(
+                        RUNTIME_DESCRIPTOR_PATH.trim_start_matches('/'),
+                    ))
+                    .unwrap()
+            )
+            .unwrap(),
+            "generation-1"
+        );
         let restart_bytes = serde_json::to_vec(&restart_metadata).unwrap();
         assert!(
             !restart_bytes

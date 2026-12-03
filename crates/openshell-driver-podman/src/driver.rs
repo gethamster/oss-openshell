@@ -1090,8 +1090,6 @@ impl PodmanComputeDriver {
     ) -> Result<(), ComputeDriverError> {
         let span_status = openshell_otel::ErrorStatusGuard::current();
         let reuse_existing_resources = restart_generation.is_some();
-        let restart_generation =
-            restart_generation.map_or_else(|| uuid::Uuid::new_v4().to_string(), ToOwned::to_owned);
         // The same immutable gateway snapshot is verified immediately before
         // any workload/supervisor pair is admitted. Do not turn a tampered
         // artifact into a runtime-only supervisor failure.
@@ -1543,7 +1541,6 @@ impl PodmanComputeDriver {
                             runtime_initiated: true,
                             sandbox_id: &sandbox.id,
                             container_id: &workload_id,
-                            generation: &restart_generation,
                             host_gateway_ip,
                             identity: &identity,
                             allow_extra_supplementary_groups:
@@ -2042,6 +2039,16 @@ impl PodmanComputeDriver {
         let launch_authentication = (!encoded_authentication.is_empty())
             .then(|| decode_launch_authentication(encoded_authentication))
             .transpose()?;
+        // Restart metadata and the runtime descriptor take their generation
+        // from these credentials, so they must name the requested one.
+        if let Some(authentication) = &launch_authentication
+            && authentication.supervisor.runtime_generation.as_str() != generation.as_str()
+        {
+            return span_status.finish(Err(ComputeDriverError::InvalidArgument(
+                "launch authentication names a different generation than the start request"
+                    .to_string(),
+            )));
+        }
         let container = self
             .find_container(sandbox_id)
             .await?
@@ -2057,20 +2064,22 @@ impl PodmanComputeDriver {
                 .as_ref()
                 .is_ok_and(|inspect| inspect.state.running)
             {
+                // Compare with the generation the supervisor serves. Pairs
+                // created before restart metadata took the gateway's
+                // generation hold a driver-minted value there.
                 let archive = self
                     .client
                     .copy_from_container(
                         &crate::isolation::supervisor_name(sandbox_id),
-                        crate::isolation::RESTART_METADATA_PATH,
+                        crate::isolation::RUNTIME_DESCRIPTOR_PATH,
                     )
                     .await?;
-                let bundle =
+                let descriptor =
                     extract_first_tar_entry(&archive).map_err(ComputeDriverError::Precondition)?;
-                let metadata = crate::isolation::restart_metadata_from_slice(&bundle)?;
-                if metadata.generation != generation.as_str() {
+                let served = crate::isolation::served_generation_from_descriptor(&descriptor)?;
+                if served != generation.as_str() {
                     return span_status.finish(Err(ComputeDriverError::Precondition(format!(
-                        "Podman sandbox is already running generation {}, not the requested generation {}",
-                        metadata.generation,
+                        "Podman sandbox is already running generation {served}, not the requested generation {}",
                         generation.as_str()
                     ))));
                 }
@@ -2164,7 +2173,6 @@ impl PodmanComputeDriver {
                     runtime_initiated: restart_metadata.runtime_initiated,
                     sandbox_id,
                     container_id: &container_id,
-                    generation: generation.as_str(),
                     host_gateway_ip: self
                         .config
                         .resolved_host_gateway_ip()
@@ -4466,6 +4474,105 @@ mod tests {
                 container::resolver_secret_name(sandbox_id)
             ))
         )
+    }
+
+    /// A running workload and supervisor whose descriptor serves `served`.
+    /// The restart metadata holds a driver-minted generation, as a pair
+    /// created before restart metadata took the gateway's generation does.
+    fn running_pair_responses(served: &str) -> Vec<StubResponse> {
+        let descriptor = serde_json::to_vec(&serde_json::json!({ "generation": served })).unwrap();
+        let mut archive = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        header.set_size(descriptor.len() as u64);
+        header.set_mode(0o600);
+        header.set_cksum();
+        archive
+            .append_data(
+                &mut header,
+                "runtime-descriptor.json",
+                descriptor.as_slice(),
+            )
+            .unwrap();
+        vec![
+            StubResponse::new(StatusCode::OK, r#"[{"Id":"ctr-1","State":"running"}]"#),
+            StubResponse::new(
+                StatusCode::OK,
+                r#"{"Id":"supervisor","Name":"supervisor","State":{"Status":"running","Running":true},"Config":{}}"#,
+            ),
+            StubResponse::new(StatusCode::OK, archive.into_inner().unwrap()),
+        ]
+    }
+
+    #[tokio::test]
+    async fn recovery_start_adopts_a_running_pair_at_the_generation_its_supervisor_serves() {
+        let (socket, requests, handle) =
+            spawn_podman_stub("recovery-adopt", running_pair_responses("generation-1"));
+        test_driver(socket.clone())
+            .start_sandbox(
+                "sandbox-1",
+                "generation-1",
+                &encoded_launch_authentication(),
+                None,
+            )
+            .await
+            .expect("a running pair at the requested generation is adopted");
+        handle.await.expect("stub should finish");
+        let requests = requests.lock().unwrap().clone();
+        assert_eq!(
+            requests[2],
+            format!(
+                "GET {}",
+                api_path(
+                    "/libpod/containers/openshell-supervisor-sandbox-1/archive?path=%2F.openshell%2Fsupervisor%2Fruntime-descriptor.json"
+                )
+            )
+        );
+        assert!(
+            !requests
+                .iter()
+                .any(|request| request.starts_with("POST ") || request.starts_with("PUT ")),
+            "adoption must not stop, start, or rewrite either container: {requests:?}"
+        );
+        let _ = fs::remove_file(socket);
+    }
+
+    #[tokio::test]
+    async fn recovery_start_refuses_a_running_pair_at_another_generation() {
+        let (socket, _requests, handle) =
+            spawn_podman_stub("recovery-refuse", running_pair_responses("generation-0"));
+        let error = test_driver(socket.clone())
+            .start_sandbox(
+                "sandbox-1",
+                "generation-1",
+                &encoded_launch_authentication(),
+                None,
+            )
+            .await
+            .expect_err("a pair serving another generation must not be adopted");
+        handle.await.expect("stub should finish");
+        assert!(
+            matches!(&error, ComputeDriverError::Precondition(message)
+                if message.contains("generation-0") && message.contains("generation-1")),
+            "{error:?}"
+        );
+        let _ = fs::remove_file(socket);
+    }
+
+    #[tokio::test]
+    async fn start_rejects_launch_authentication_for_another_generation() {
+        let error = test_driver(PathBuf::from("/nonexistent/podman.sock"))
+            .start_sandbox(
+                "sandbox-1",
+                "generation-2",
+                &encoded_launch_authentication(),
+                None,
+            )
+            .await
+            .expect_err("credentials for another generation must be refused");
+        assert!(
+            matches!(error, ComputeDriverError::InvalidArgument(_)),
+            "{error:?}"
+        );
     }
 
     fn restart_responses() -> Vec<StubResponse> {
