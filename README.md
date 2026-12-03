@@ -146,6 +146,6 @@ respective licenses and notices; see [THIRD-PARTY-NOTICES](THIRD-PARTY-NOTICES).
 [repo]: https://github.com/gethamster/oss-openshell
 [releases]: https://github.com/gethamster/oss-openshell/releases
 [issues]: https://github.com/gethamster/oss-openshell/issues
-[hamster-oss]: https://github.com/gethamster/oss-system
+[hamster-oss]: https://github.com/gethamster/hamster
 [adam]: https://github.com/gethamster/adam
 [microvm]: https://github.com/gethamster/oss-openshell-kata
