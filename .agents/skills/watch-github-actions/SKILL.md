@@ -81,9 +81,9 @@ gh run list --branch feature-branch
 
 ## Check Runs for a PR
 
-On `gethamster/oss-openshell` none of these GitHub workflows run, so no
-`OpenShell / ...` status is posted on a pull request. Run the local checks for
-the code you changed; a maintainer reviews each change in Hamster's Foundry.
+On `gethamster/oss-openshell` no workflow posts an `OpenShell / ...` status on a
+pull request. Run the local checks for the code you changed; a maintainer
+reviews each change in Hamster's Foundry.
 
 List workflow runs associated with a PR:
 
