@@ -4,6 +4,11 @@ This document describes how OpenShell's continuous integration works for pull re
 
 For local test commands see [TESTING.md](TESTING.md). For PR conventions see [CONTRIBUTING.md](CONTRIBUTING.md).
 
+`gethamster/oss-openshell` is a fork of the repository this document describes. Read what
+follows as upstream's workflows and settings: `Branch Checks`, `Helm Lint`, `Required CI
+Gates`, `Branch E2E Checks` and the merge queue do not exist here, and nothing here requires
+a status on a pull request.
+
 ## Overview
 
 PR CI runs on standard GitHub-hosted runners. `Branch Checks` and `Helm Lint` trigger on `pull_request` and `merge_group`. Workflow runs from outside contributors wait for a maintainer to approve them in the Actions tab.
@@ -54,10 +59,9 @@ become current CI behavior until the corresponding workflows implement them.
 
 `pull_request` runs from forks get a read-only token and no secrets, so they cannot post statuses. `Required CI Gates` runs from the base repository (`pull_request_target` and `workflow_run`), never checks out PR code, and posts the required `OpenShell / ...` statuses on the PR head SHA. E2E suites are opt-in because they are more expensive.
 
-On the `gethamster/oss-openshell` fork no workflow posts the required
-`OpenShell / ...` statuses on a pull request. Run the local checks for
-the code you changed (see [Making a change](CONTRIBUTING.md#making-a-change)). A
-maintainer reviews each change in Hamster's Foundry before it lands on `main`.
+Run the local checks for the code you changed (see
+[Making a change](CONTRIBUTING.md#making-a-change)). A maintainer reviews each change in
+Hamster's Foundry before it lands on `main`.
 
 Merge queue validation is a second integration gate for `main`. After a PR has passed the required PR-head statuses, a maintainer adds it to the merge queue. GitHub creates a temporary merge-group branch that combines the latest `main`, the queued PR, and any earlier queued PRs. The same required `OpenShell / ...` status contexts are then published against the merge-group SHA before GitHub merges it.
 
