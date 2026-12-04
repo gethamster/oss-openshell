@@ -9,6 +9,7 @@
 //! The gateway knows only the driver's name and the keys it owns or has
 //! deprecated. It never parses the rest of the table.
 
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 
 use openshell_core::{Error, Result};
@@ -193,15 +194,122 @@ impl LocalDriver {
 
     /// The directory for this driver's launch sockets. The launcher owns it
     /// and restricts it to the gateway's user, so nothing else should use it.
+    ///
+    /// It sits under the state folder when a launch's socket fits there. A deep
+    /// state folder (a macOS install under `~/.local/share`) leaves no room within
+    /// the platform's socket path limit, so the sockets then go to a folder of the
+    /// user's own temp directory named by the state folder. The launcher creates and
+    /// checks it on every start, so a cleaned temp directory costs nothing.
     #[must_use]
     pub fn socket_dir(self) -> PathBuf {
         let name = self.name;
-        openshell_core::paths::openshell_state_dir().map_or_else(
+        let preferred = openshell_core::paths::openshell_state_dir().map_or_else(
             |_| PathBuf::from("target/openshell/run").join(name),
             |dir| dir.join("run").join(name),
-        )
+        );
+        fitting_socket_dir(preferred, name, user_temp_dir)
     }
+}
+
+/// The longest Unix socket path the platform binds, without its terminating NUL.
+#[cfg(target_os = "macos")]
+const SOCKET_PATH_MAX: usize = 103;
+#[cfg(not(target_os = "macos"))]
+const SOCKET_PATH_MAX: usize = 107;
+/// What each launch adds below the socket dir (see `launcher::prepare_socket`).
+const LAUNCH_SOCKET: &str = "/XXXXXX/driver.sock";
+
+/// `preferred` when a launch's socket fits under it, otherwise a folder of the
+/// user's temp directory named by `preferred`, so separate installs stay apart.
+fn fitting_socket_dir(preferred: PathBuf, name: &str, temp: impl FnOnce() -> PathBuf) -> PathBuf {
+    if preferred.as_os_str().len() + LAUNCH_SOCKET.len() <= SOCKET_PATH_MAX {
+        return preferred;
+    }
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    preferred.hash(&mut hasher);
+    temp()
+        .join(format!("openshell-{:08x}", hasher.finish() & 0xffff_ffff))
+        .join(name)
+}
+
+/// The current user's own temp directory. On macOS that is the per-user folder
+/// under `/var/folders`, which the gateway's environment may not name (`TMPDIR`
+/// is not passed through); elsewhere the usual temp directory.
+fn user_temp_dir() -> PathBuf {
+    #[cfg(target_os = "macos")]
+    if let Ok(output) = std::process::Command::new("/usr/bin/getconf")
+        .arg("DARWIN_USER_TEMP_DIR")
+        .output()
+        && output.status.success()
+        && let Ok(text) = String::from_utf8(output.stdout)
+        && !text.trim().is_empty()
+    {
+        return PathBuf::from(text.trim());
+    }
+    std::env::temp_dir()
 }
 
 /// How long to wait between starts while a named driver's backend is down.
 pub const BACKEND_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(2);
+
+#[cfg(test)]
+mod socket_dir_tests {
+    use super::*;
+
+    const MAC_TEMP: &str = "/var/folders/zz/zyxvpxvq6csfxvn_n0000000000000/T/";
+
+    #[test]
+    fn a_state_folder_with_room_keeps_its_sockets() {
+        let preferred = PathBuf::from("/var/lib/openshell/state/openshell/run/docker");
+        assert_eq!(
+            fitting_socket_dir(preferred.clone(), "docker", || unreachable!()),
+            preferred
+        );
+    }
+
+    #[test]
+    fn a_deep_mac_install_moves_its_sockets_to_the_user_temp_folder() {
+        for user in ["a", "maxtuzz", "a-very-long-mac-user-name-for-testing"] {
+            let preferred = PathBuf::from(format!(
+                "/Users/{user}/.local/share/hamster-system/local/config/sandbox/gateway-state/openshell/run/docker"
+            ));
+            // Today's path does not fit: the gateway refused to start the Docker driver.
+            assert!(
+                preferred.as_os_str().len() + LAUNCH_SOCKET.len() > 103,
+                "{user}"
+            );
+            let dir = fitting_socket_dir(preferred.clone(), "docker", || PathBuf::from(MAC_TEMP));
+            assert!(dir.starts_with(MAC_TEMP), "{user}: {}", dir.display());
+            assert!(dir.ends_with("docker"));
+            let socket = dir.join("abc123").join("driver.sock");
+            assert!(
+                socket.as_os_str().len() <= 103,
+                "{user}: {} is too long",
+                socket.display()
+            );
+            // The same state folder always maps to the same place; another does not.
+            assert_eq!(
+                dir,
+                fitting_socket_dir(preferred, "docker", || PathBuf::from(MAC_TEMP))
+            );
+        }
+        let one = fitting_socket_dir(
+            PathBuf::from(format!("/Users/a/{}", "x".repeat(100))),
+            "docker",
+            || PathBuf::from(MAC_TEMP),
+        );
+        let two = fitting_socket_dir(
+            PathBuf::from(format!("/Users/b/{}", "x".repeat(100))),
+            "docker",
+            || PathBuf::from(MAC_TEMP),
+        );
+        assert_ne!(one, two);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_user_temp_folder_is_the_per_user_one_on_macos() {
+        let dir = user_temp_dir();
+        assert!(dir.starts_with("/var/folders/"), "{}", dir.display());
+    }
+}
