@@ -25,7 +25,8 @@ CACHE_LOCK = '/cargo/.cache-guard.lock'
 CACHE_BOUNDS = ['--bound', '/cargo', '12', '--bound', '/target', '60']
 # The binaries .dagger/release.py ships, each with the target it builds for.
 SHIPPED = [('openshell', 'musl'), ('openshell-gateway', 'gnu'),
-           ('openshell-driver-docker', 'gnu'), ('openshell-driver-podman', 'gnu')]
+           ('openshell-driver-docker', 'gnu'), ('openshell-driver-podman', 'gnu'),
+           ('openshell-supervisor', 'gnu'), ('openshell-sandbox', 'musl')]
 MACHINES = {'linux/amd64': 'x86_64', 'linux/arm64': 'aarch64'}
 
 
