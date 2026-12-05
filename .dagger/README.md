@@ -37,3 +37,32 @@ The controller owns source admission, artifact receipts and R2 publication.
 Source and publication credentials are not inputs to these build commands.
 The existing GitHub release workflow remains enabled until the managed outputs
 have completed platform and runtime qualification.
+
+## Retained gateway image
+
+`.dagger/gateway-image.json` packages the already built `0.1.11-system.6`
+Linux AMD64 GNU gateway and Docker/Podman drivers. It takes one frozen
+`binaries` artifact input from native build
+`bcec8cca80032095289e78fe03b1bd5e2f74a03d587b91bcbac6ee0588cad3e7`,
+whose binary source is `2dd0fe2100e3040eafa347b6dc1500cdd2c5aa53`.
+The input must contain its controller `receipt.json` and the three GNU
+archives under `artifacts/`. Their exact digests and sizes are checked before
+extracting the expected regular files. This recipe never invokes Cargo or Nix.
+
+The existing gateway Dockerfile supplies the pinned Distroless Debian 13 base,
+nonroot user, entrypoint and driver paths. Before retaining the OCI archive,
+the recipe checks each ELF interpreter and dependencies, resolves the libraries
+inside that runtime, and runs all three binaries with `--version`.
+`openshell-gateway.oci.tar` and `gateway-image-receipt.json` are the managed
+outputs. The receipt and image labels distinguish the packaging source commit
+from the binary source and native build; packaging a newer wrapper does not
+imply that newer Rust changes were compiled into these binaries.
+
+The existing managed publication contract calls `publish-image` with
+`REGISTRY_IMAGE` ending in `/openshell-gateway` and `REGISTRY_TOKEN`. It imports
+the retained image and returns an immutable registry digest. Hosted gateway
+selection and rollout remain separate from image publication.
+
+Run the input-boundary tests with `python3 .dagger/gateway_image_test.py`.
+The managed `runtime` check exercises the actual image, including library
+resolution and binary versions, before publication.
