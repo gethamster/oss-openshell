@@ -12,7 +12,12 @@ import tarfile
 
 NATIVE_PROJECT = 'oss-openshell-linux-amd64'
 NATIVE_REPOSITORY = '100c77cc-3a7d-4d99-bd39-42675672906c'
-BINARIES = ('openshell-gateway', 'openshell-driver-docker', 'openshell-driver-podman')
+BINARIES = {'openshell-gateway': 'gnu', 'openshell-driver-docker': 'gnu', 'openshell-driver-podman': 'gnu',
+            'openshell-supervisor': 'gnu', 'openshell-sandbox': 'musl'}
+
+
+def archive_name(binary):
+    return binary + '-x86_64-unknown-linux-' + BINARIES[binary] + '.tar.gz'
 
 
 def digest(path):
@@ -42,7 +47,7 @@ def validate_receipt(value):
     artifacts = result['outcome']['artifacts']
     archives = {}
     for binary in BINARIES:
-        name = binary + '-x86_64-unknown-linux-gnu.tar.gz'
+        name = archive_name(binary)
         rows = [row for row in artifacts if row['name'] == name]
         if len(rows) != 1:
             raise ValueError('Native archive receipt must contain one entry: ' + name)
@@ -73,12 +78,16 @@ def extract(archive, binary, destination):
             target.chmod(0o755 if member.name.startswith('bin/') else 0o644)
 
 
-def elf_details(binary):
+def elf_details(binary, static=False):
     header = subprocess.check_output(['readelf', '-h', str(binary)], text=True)
     program = subprocess.check_output(['readelf', '-l', str(binary)], text=True)
     dynamic = subprocess.check_output(['readelf', '-d', str(binary)], text=True)
     if 'ELF64' not in header or 'Advanced Micro Devices X86-64' not in header:
         raise ValueError('Native archive is not Linux AMD64 ELF64')
+    if static:
+        if 'INTERP' in program or '(NEEDED)' in dynamic:
+            raise ValueError('Sandbox executable must be statically linked')
+        return {'interpreter': None, 'needed': []}
     match = re.search(r'Requesting program interpreter: ([^\]]+)', program)
     if not match or match[1] != '/lib64/ld-linux-x86-64.so.2':
         raise ValueError('Native archive has an unexpected GNU interpreter')
@@ -96,9 +105,9 @@ def stage(inputs, source, output, identity):
         raise ValueError('Exactly one frozen binaries input is required')
     retained = inputs / 'binaries'
     pins = validate_receipt(json.loads((retained / 'receipt.json').read_text()))
-    expected_names = {binary + '-x86_64-unknown-linux-gnu.tar.gz' for binary in BINARIES}
+    expected_names = {archive_name(binary) for binary in BINARIES}
     if {path.name for path in (retained / 'artifacts').iterdir()} != expected_names:
-        raise ValueError('Frozen binaries input must contain exactly the three GNU archives')
+        raise ValueError('Frozen binaries input must contain the gateway and verifier runtime archives')
     dockerfile = source / 'deploy/docker/Dockerfile.gateway'
     base = re.search(r'^ARG GATEWAY_BASE_IMAGE=(\S+)$', dockerfile.read_text(), re.M)
     if not base or not re.fullmatch(r'gcr.io/distroless/cc-debian13:nonroot@sha256:[a-f0-9]{64}', base[1]):
@@ -107,16 +116,24 @@ def stage(inputs, source, output, identity):
     staged = context / 'deploy/docker/.build/prebuilt-binaries/amd64'
     staged.mkdir(parents=True)
     shutil.copyfile(dockerfile, context / 'deploy/docker/Dockerfile.gateway')
+    for kind in ('supervisor', 'sandbox'):
+        shutil.copyfile(source / ('deploy/docker/Dockerfile.' + kind), context / ('deploy/docker/Dockerfile.' + kind))
+    supervisor = (source / 'deploy/docker/Dockerfile.supervisor').read_text()
+    bases = re.findall(r'^ARG (?:SUPERVISOR_BASE_IMAGE|SUPERVISOR_RUNTIME_LIBRARIES_IMAGE)=(\S+)$', supervisor, re.M)
+    if len(bases) != 2 or any(not re.fullmatch(r'gcr.io/distroless/[a-z0-9-]+@sha256:[a-f0-9]{64}', value) for value in bases):
+        raise ValueError('Supervisor bases must retain immutable Distroless images')
+    if not re.search(r'^FROM scratch AS sandbox$', (source / 'deploy/docker/Dockerfile.sandbox').read_text(), re.M):
+        raise ValueError('Sandbox image must remain scratch-based')
     records = []
     for binary, (sha256, size) in pins['archives'].items():
-        name = binary + '-x86_64-unknown-linux-gnu.tar.gz'
+        name = archive_name(binary)
         archive = retained / 'artifacts' / name
         if archive.is_symlink() or not archive.is_file() or archive.stat().st_size != size or digest(archive) != sha256:
             raise ValueError('Native archive bytes differ: ' + name)
         unpacked = output / binary
         extract(archive, binary, unpacked)
         executable = unpacked / 'bin' / binary
-        details = elf_details(executable)
+        details = elf_details(executable, static=binary == 'openshell-sandbox')
         shutil.copyfile(executable, staged / binary)
         (staged / binary).chmod(0o755)
         for license_name in ('LICENSE', 'LICENSE-UPSTREAM'):
@@ -130,7 +147,7 @@ def stage(inputs, source, output, identity):
     receipt = {'schema_version': 1, 'wrapper_source': wrapper, 'binary_source': pins['binary_source'],
                'native_build_id': pins['native_build_id'], 'version': pins['version'],
                'native_receipt_sha256': digest(retained / 'receipt.json'), 'platform': 'linux/amd64',
-               'base_image': base[1], 'binaries': records}
+               'base_image': base[1], 'supervisor_base_image': bases[0], 'binaries': records}
     (output / 'gateway-image-inputs.json').write_text(json.dumps(receipt, sort_keys=True) + '\n')
 
 

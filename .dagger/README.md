@@ -5,7 +5,8 @@ controller. Set `OPENSHELL_VERSION` to the accepted `0.1.N-system.M` version in
 the controller configuration, named after the upstream base (for example
 `0.1.11-system.1`); that value is part of the build identity. Each release
 ships the CLI, the gateway, and the Docker and Podman compute drivers the
-gateway starts from its own directory.
+gateway starts from its own directory. Linux releases also retain the static
+sandbox and GNU supervisor executables that verify and use its session credentials.
 
 Linux workers use the pinned Nix image and this repository's `flake.lock`, Rust
 toolchain, GNU sysroots and musl CLI targets. The release shell realizes only
@@ -27,7 +28,7 @@ It holds a lock on the cargo home, empties a volume over its bound (cargo home
 before cargo runs. Git checkouts carry a 1970 mtime and cargo judges workspace
 crates by mtime, so without that stamp a changed crate would look fresh and the
 previous commit's binaries would ship; the version check alone cannot catch that,
-because commits share a release version. The build also fails unless all four
+because commits share a release version. The build also fails unless all six Linux
 shipped binaries were written by this run. Targets are named by platform,
 toolchain (from `rust-toolchain.toml`) and profile. The Nix image has no `flock`,
 so the recipe adds Ubuntu's. `scripts/cache-guard-test.sh` shows the failure and
@@ -41,34 +42,35 @@ have completed platform and runtime qualification.
 ## Retained gateway image
 
 `.dagger/gateway-image.json` packages the retained Linux AMD64 GNU gateway
-and Docker/Podman drivers. It takes one controller-frozen `binaries` artifact
+and Docker/Podman drivers, plus the matching sandbox and supervisor. It takes one controller-frozen `binaries` artifact
 input from a successful `oss-openshell-linux-amd64` build of this repository.
 The controller authenticates the receipt hash, build identity and selected
 artifact bindings, then verifies every staged file against those bindings.
 The recipe accepts no separate manual download or release-pin argument.
 
-The input must contain its controller `receipt.json` and exactly the three GNU
-archives under `artifacts/`. The recipe derives the binary source, native build,
+The input must contain its controller `receipt.json` and exactly the four GNU archives and the static musl sandbox
+archive under `artifacts/`. The recipe derives the binary source, native build,
 release version, and archive hashes and sizes from that receipt, validates the
 repository, project, platform and version format, and verifies the bytes before
 extracting only the expected regular files. To package another retained native
 release, update the project's frozen artifact input; no recipe change or native
-recompilation is required. The first enrolled input can remain pinned to the
-published `.6` build while newer native releases are qualified separately.
+recompilation is required. All runtime images consume the same frozen binary source and native build.
 This recipe never invokes Cargo or Nix.
 
 The existing gateway Dockerfile supplies the pinned Distroless Debian 13 base,
 nonroot user, entrypoint and driver paths. Before retaining the OCI archive,
 the recipe checks each ELF interpreter and dependencies, resolves the libraries
-inside that runtime, and runs all three binaries with `--version`.
-`openshell-gateway.oci.tar` and `gateway-image-receipt.json` are the managed
-outputs. The receipt and image labels distinguish the packaging source commit
+inside that runtime, and runs each bundled binary with `--version`. The sandbox image remains a
+static, nonroot scratch image; the supervisor retains its pinned Distroless bases.
+`openshell-gateway.oci.tar`, `openshell-supervisor.oci.tar`,
+`openshell-sandbox.oci.tar` and `gateway-image-receipt.json` are the managed outputs. The receipt and image labels distinguish the packaging source commit
 from the binary source and native build; packaging a newer wrapper does not
 imply that newer Rust changes were compiled into these binaries.
 
 The existing managed publication contract calls `publish-image` with
 `REGISTRY_IMAGE` ending in `/openshell-gateway` and `REGISTRY_TOKEN`. It imports
-the retained image and returns an immutable registry digest. Hosted gateway
+the retained images and returns immutable registry digests for the gateway
+and the fixed `openshell-supervisor` and `openshell-sandbox` sibling repositories. Hosted gateway
 selection and rollout remain separate from image publication.
 
 Run the input-boundary tests with `python3 .dagger/gateway_image_test.py`.
