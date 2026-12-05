@@ -201,10 +201,16 @@ impl Federation {
             || selector.exp <= selector.iat
             || selector.exp - selector.iat > 300
             || !identifier(&selector.jti)
-            || jsonwebtoken::decode_header(token)
-                .map_err(|_| invalid())?
-                .alg
-                != jsonwebtoken::Algorithm::EdDSA
+            || !matches!(
+                jsonwebtoken::decode_header(token)
+                    .map_err(|_| invalid())?
+                    .alg,
+                jsonwebtoken::Algorithm::EdDSA
+                    | jsonwebtoken::Algorithm::RS256
+                    | jsonwebtoken::Algorithm::RS384
+                    | jsonwebtoken::Algorithm::RS512
+                    | jsonwebtoken::Algorithm::ES384
+            )
         {
             return Err(invalid());
         }
@@ -245,7 +251,7 @@ impl Federation {
                     })
             })
             .await?;
-        let mut identity = cache.validate_token(token).await?;
+        let mut identity = cache.validate_federated_token(token).await?;
         identity.subject =
             serde_json::to_string(&[selector.iss, identity.subject]).map_err(|_| invalid())?;
         identity.roles = vec![self.config.user_role.clone()];
@@ -285,6 +291,8 @@ mod tests {
         server: MockServer,
         key: jsonwebtoken::EncodingKey,
         x: String,
+        algorithm: jsonwebtoken::Algorithm,
+        jwk: serde_json::Value,
     }
     impl Issuer {
         async fn new() -> Self {
@@ -296,7 +304,71 @@ mod tests {
                     .unwrap();
             let spki = pair.public_key_der();
             let x = URL_SAFE_NO_PAD.encode(&spki[spki.len() - 32..]);
-            let issuer = Self { server, key, x };
+            let jwk = json!({"kid":"key","kty":"OKP","crv":"Ed25519","x":x,"alg":"EdDSA"});
+            let issuer = Self {
+                server,
+                key,
+                x,
+                algorithm: jsonwebtoken::Algorithm::EdDSA,
+                jwk,
+            };
+            issuer.serve().await;
+            issuer
+        }
+        async fn rsa(bits: usize) -> Self {
+            use rsa::{pkcs1::EncodeRsaPrivateKey as _, traits::PublicKeyParts as _};
+            crate::install_jsonwebtoken_crypto_provider();
+            let private =
+                rsa::PrivateKey::new(&mut rand_ssh::rng(), bits).expect("generate RSA key");
+            let pem = private
+                .to_pkcs1_pem(rsa::pkcs1::LineEnding::LF)
+                .expect("encode RSA key");
+            let jwk = json!({"kid":"key","kty":"RSA","alg":"RS256",
+                "n":URL_SAFE_NO_PAD.encode(private.n().to_be_bytes_trimmed_vartime()),
+                "e":URL_SAFE_NO_PAD.encode(private.e().to_be_bytes_trimmed_vartime())});
+            let issuer = Self {
+                server: MockServer::start().await,
+                key: jsonwebtoken::EncodingKey::from_rsa_pem(pem.as_bytes()).expect("load RSA key"),
+                x: String::new(),
+                algorithm: jsonwebtoken::Algorithm::RS256,
+                jwk,
+            };
+            issuer.serve().await;
+            issuer
+        }
+        async fn ec(p384: bool) -> Self {
+            crate::install_jsonwebtoken_crypto_provider();
+            let (signature, curve, algorithm, width) = if p384 {
+                (
+                    &rcgen::PKCS_ECDSA_P384_SHA384,
+                    "P-384",
+                    jsonwebtoken::Algorithm::ES384,
+                    48,
+                )
+            } else {
+                (
+                    &rcgen::PKCS_ECDSA_P256_SHA256,
+                    "P-256",
+                    jsonwebtoken::Algorithm::ES256,
+                    32,
+                )
+            };
+            let pair =
+                openshell_crypto::pki::generate_keypair_for(signature).expect("generate EC key");
+            let spki = pair.public_key_der();
+            let point = &spki[spki.len() - 2 * width..];
+            let jwk = json!({"kid":"key","kty":"EC","alg":format!("{algorithm:?}"),"crv":curve,
+                "x":URL_SAFE_NO_PAD.encode(&point[..width]),"y":URL_SAFE_NO_PAD.encode(&point[width..])});
+            let issuer = Self {
+                server: MockServer::start().await,
+                key: jsonwebtoken::EncodingKey::from_ec_pem(
+                    pair.serialize_pem().expect("export EC key").as_bytes(),
+                )
+                .expect("load EC key"),
+                x: String::new(),
+                algorithm,
+                jwk,
+            };
             issuer.serve().await;
             issuer
         }
@@ -309,20 +381,130 @@ mod tests {
                 ))
                 .mount(server)
                 .await;
-            Mock::given(method("GET")).and(path("/keys"))
-                .respond_with(ResponseTemplate::new(200).set_body_json(json!({"keys":[{"kid":"key","kty":"OKP","crv":"Ed25519","x":self.x,"alg":"EdDSA"}]})))
-                .mount(server).await;
+            Mock::given(method("GET"))
+                .and(path("/keys"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({"keys":[self.jwk]})))
+                .mount(server)
+                .await;
         }
         fn token(&self, subject: &str) -> String {
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
                 .as_secs();
-            let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::EdDSA);
+            let mut header = jsonwebtoken::Header::new(self.algorithm);
             header.kid = Some("key".into());
             openshell_crypto::jwt::encode(&header, &json!({"iss":self.server.uri(),"sub":subject,"aud":"api","iat":now,"exp":now+300,"jti":"execution","roles":["openshell-admin"]}), &self.key).unwrap()
         }
     }
+    #[tokio::test]
+    async fn accepts_rsa4096_and_p384_after_signing_key_rotation() {
+        for issuer in [
+            Issuer::rsa(3072).await,
+            Issuer::rsa(4096).await,
+            Issuer::ec(true).await,
+        ] {
+            let registry = MockServer::start().await;
+            registrations(
+                &registry,
+                vec![json!({"issuer":issuer.server.uri(),"audience":"api","subjects":["agent"]})],
+            )
+            .await;
+            let cache = cache(&registry, &issuer).await;
+            let accepted = cache
+                .federation
+                .as_ref()
+                .unwrap()
+                .authenticate(&issuer.token("agent"))
+                .await
+                .expect("stronger signer is accepted");
+            assert_eq!(
+                accepted.subject,
+                serde_json::to_string(&[issuer.server.uri(), "agent".into()]).unwrap()
+            );
+            assert_eq!(accepted.roles, vec!["openshell-user"]);
+            assert_eq!(accepted.scopes, Vec::<String>::new());
+            let token = issuer.token("agent");
+            let payload = token.split('.').nth(1).unwrap();
+            let mut claims: serde_json::Value =
+                serde_json::from_slice(&URL_SAFE_NO_PAD.decode(payload).unwrap()).unwrap();
+            claims["exp"] = json!(claims["iat"].as_u64().unwrap() + 301);
+            let extended = openshell_crypto::jwt::encode(
+                &jsonwebtoken::decode_header(&token).unwrap(),
+                &claims,
+                &issuer.key,
+            )
+            .unwrap();
+            assert_eq!(
+                cache
+                    .federation
+                    .as_ref()
+                    .unwrap()
+                    .authenticate(&extended)
+                    .await
+                    .expect_err("stronger signatures must not extend token lifetime")
+                    .reason,
+                AuthFailureReason::InvalidCredential
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn federation_rejects_weak_keys_without_changing_generic_oidc() {
+        for issuer in [Issuer::rsa(2048).await, Issuer::ec(false).await] {
+            let registry = MockServer::start().await;
+            registrations(
+                &registry,
+                vec![json!({"issuer":issuer.server.uri(),"audience":"api","subjects":["agent"]})],
+            )
+            .await;
+            let cache = cache(&registry, &issuer).await;
+            let token = issuer.token("agent");
+            assert!(
+                cache.validate_token(&token).await.is_ok(),
+                "generic OIDC remains compatible"
+            );
+            assert_eq!(
+                cache
+                    .federation
+                    .as_ref()
+                    .unwrap()
+                    .authenticate(&token)
+                    .await
+                    .expect_err("weak federation key is rejected")
+                    .reason,
+                AuthFailureReason::InvalidCredential
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn federation_rejects_algorithm_confusion_after_rotation() {
+        let issuer = Issuer::ec(true).await;
+        let registry = MockServer::start().await;
+        registrations(
+            &registry,
+            vec![json!({"issuer":issuer.server.uri(),"audience":"api","subjects":["agent"]})],
+        )
+        .await;
+        let cache = cache(&registry, &issuer).await;
+        let token = issuer.token("agent");
+        let parts: Vec<_> = token.split('.').collect();
+        let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"HS256","kid":"key"}"#);
+        let forged = format!("{header}.{}.{}", parts[1], parts[2]);
+        assert_eq!(
+            cache
+                .federation
+                .as_ref()
+                .unwrap()
+                .authenticate(&forged)
+                .await
+                .expect_err("an asymmetric key cannot authorize a symmetric algorithm")
+                .reason,
+            AuthFailureReason::InvalidCredential
+        );
+    }
+
     /// The gateway's own cache, as its startup builds it once.
     async fn cache(registry: &MockServer, issuer: &Issuer) -> Arc<JwksCache> {
         let config = OidcConfig {
