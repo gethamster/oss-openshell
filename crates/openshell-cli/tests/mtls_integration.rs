@@ -404,6 +404,11 @@ async fn cli_connects_with_client_cert() {
             let mut client = grpc_client(&endpoint, &tls).await.unwrap();
             let response = client.health(HealthRequest {}).await.unwrap();
             assert_eq!(response.get_ref().status, ServiceStatus::Healthy as i32);
+            let wrong_name = format!("https://127.0.0.1:{}", addr.port());
+            assert!(
+                grpc_client(&wrong_name, &tls).await.is_err(),
+                "enrolled mTLS must still verify the gateway certificate hostname"
+            );
         })
         .await;
 }
