@@ -88,7 +88,7 @@ const OIDC_CA_BUNDLE_MAX_BYTES: u64 = 1024 * 1024;
 /// preventing a "thundering herd" when the TTL expires or a new `kid`
 /// is encountered under concurrent load.
 pub struct JwksCache {
-    keys: Arc<RwLock<HashMap<String, (DecodingKey, Algorithm)>>>,
+    keys: Arc<RwLock<HashMap<String, CachedKey>>>,
     jwks_uri: String,
     /// The issuer's own listener on this host, when one is configured.
     transport: Option<IssuerTransport>,
@@ -403,6 +403,44 @@ async fn fetch_bounded_json_from<T: serde::de::DeserializeOwned>(
     serde_json::from_slice(&body).map_err(|error| {
         FetchError::Rejected(format!("{description} response parse failed: {error}"))
     })
+}
+
+#[derive(Clone)]
+struct CachedKey {
+    decoding_key: DecodingKey,
+    algorithm: Algorithm,
+    federation_allowed: bool,
+}
+
+#[derive(Clone, Copy)]
+enum TokenPolicy {
+    Oidc,
+    Federation,
+}
+
+/// Minimum RSA modulus size accepted for federated runtime identities.
+const FEDERATION_RSA_MIN_BITS: usize = 3072;
+
+/// Federation uses stronger signing keys while accepting Ed25519 during rollover.
+fn federation_key_allowed(key: &JwkKey, algorithm: Algorithm) -> bool {
+    match (key.kty.as_str(), algorithm) {
+        ("RSA", Algorithm::RS256 | Algorithm::RS384 | Algorithm::RS512) => {
+            use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+            let Ok(modulus) = URL_SAFE_NO_PAD.decode(&key.n) else {
+                return false;
+            };
+            modulus
+                .iter()
+                .position(|byte| *byte != 0)
+                .is_some_and(|first| {
+                    (modulus.len() - first) * 8 - modulus[first].leading_zeros() as usize
+                        >= FEDERATION_RSA_MIN_BITS
+                })
+        }
+        ("EC", Algorithm::ES384) => key.crv == "P-384",
+        ("OKP", Algorithm::EdDSA) => key.crv == "Ed25519",
+        _ => false,
+    }
 }
 
 /// JWKS key set.
@@ -887,7 +925,7 @@ impl JwksCache {
         )
         .await?;
 
-        let mut new_keys = HashMap::new();
+        let mut new_keys: HashMap<String, CachedKey> = HashMap::new();
         let mut poisoned_kids = HashSet::new();
         let total = jwk_set.keys.len();
 
@@ -900,8 +938,8 @@ impl JwksCache {
 
             match parse_jwk(key) {
                 Ok((kid, dk, alg)) => {
-                    if let Some((_, existing_alg)) = new_keys.get(&kid) {
-                        if *existing_alg == alg {
+                    if let Some(existing) = new_keys.get(&kid) {
+                        if existing.algorithm == alg {
                             warn!(
                                 kid = %kid,
                                 algorithm = ?alg,
@@ -909,7 +947,7 @@ impl JwksCache {
                             );
                             continue;
                         }
-                        let existing_alg = *existing_alg;
+                        let existing_alg = existing.algorithm;
                         new_keys.remove(&kid);
                         poisoned_kids.insert(kid.clone());
                         warn!(
@@ -920,7 +958,14 @@ impl JwksCache {
                         );
                         continue;
                     }
-                    new_keys.insert(kid, (dk, alg));
+                    new_keys.insert(
+                        kid,
+                        CachedKey {
+                            decoding_key: dk,
+                            algorithm: alg,
+                            federation_allowed: federation_key_allowed(key, alg),
+                        },
+                    );
                 }
                 Err(reason) => warn_skip(key, reason),
             }
@@ -1067,6 +1112,24 @@ impl JwksCache {
     /// This is the authentication step — it verifies the caller's identity
     /// but does not check authorization (that's `authz::AuthzPolicy::check`).
     pub async fn validate_token(&self, token: &str) -> Result<Identity, AuthRejection> {
+        self.validate_token_with_policy(token, TokenPolicy::Oidc)
+            .await
+    }
+
+    /// Verify a runtime token using the federation signing-key policy.
+    pub(super) async fn validate_federated_token(
+        &self,
+        token: &str,
+    ) -> Result<Identity, AuthRejection> {
+        self.validate_token_with_policy(token, TokenPolicy::Federation)
+            .await
+    }
+
+    async fn validate_token_with_policy(
+        &self,
+        token: &str,
+        policy: TokenPolicy,
+    ) -> Result<Identity, AuthRejection> {
         crate::install_jsonwebtoken_crypto_provider();
 
         self.refresh_if_stale().await.map_err(|e| {
@@ -1108,23 +1171,22 @@ impl JwksCache {
             keys_guard = self.keys.read().await;
         }
 
-        let (decoding_key, cached_algorithm) = keys_guard
-            .get(&kid)
-            .map(|(dk, alg)| (dk.clone(), *alg))
-            .ok_or_else(|| {
-                debug!(kid = %kid, "JWT kid not found in JWKS");
-                reject(
-                    AuthFailureReason::InvalidCredential,
-                    Status::unauthenticated("invalid token: unknown signing key"),
-                )
-            })?;
+        let key = keys_guard.get(&kid).cloned().ok_or_else(|| {
+            debug!(kid = %kid, "JWT kid not found in JWKS");
+            reject(
+                AuthFailureReason::InvalidCredential,
+                Status::unauthenticated("invalid token: unknown signing key"),
+            )
+        })?;
         drop(keys_guard);
 
-        if header.alg != cached_algorithm {
+        if header.alg != key.algorithm
+            || matches!(policy, TokenPolicy::Federation) && !key.federation_allowed
+        {
             debug!(
                 header_alg = ?header.alg,
-                expected = ?cached_algorithm,
-                "JWT algorithm mismatch for cached signing key"
+                expected = ?key.algorithm,
+                "JWT signing key does not match token policy"
             );
             return Err(reject(
                 AuthFailureReason::InvalidCredential,
@@ -1132,18 +1194,19 @@ impl JwksCache {
             ));
         }
 
-        let mut validation = Validation::new(cached_algorithm);
+        let mut validation = Validation::new(key.algorithm);
         validation.set_issuer(&[&self.config.issuer]);
         validation.set_audience(&[&self.config.audience]);
         validation.set_required_spec_claims(&["iss", "aud", "exp", "sub"]);
 
-        let token_data = decode::<OidcClaims>(token, &decoding_key, &validation).map_err(|e| {
-            debug!(error = %e, "JWT validation failed");
-            reject(
-                decode_failure_reason(e.kind()),
-                Status::unauthenticated(format!("invalid token: {e}")),
-            )
-        })?;
+        let token_data =
+            decode::<OidcClaims>(token, &key.decoding_key, &validation).map_err(|e| {
+                debug!(error = %e, "JWT validation failed");
+                reject(
+                    decode_failure_reason(e.kind()),
+                    Status::unauthenticated(format!("invalid token: {e}")),
+                )
+            })?;
 
         let mut claims = token_data.claims;
         claims.extract_roles(&self.config.roles_claim);
