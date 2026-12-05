@@ -11,6 +11,8 @@ Diagnose a gateway and its selected compute platform. Do not assume OpenShell pr
 
 Use `openshell` first to identify the active endpoint. Then use the platform tools that match the gateway's compute driver: `docker`, `podman`, `kubectl`/`helm`, or VM driver logs.
 
+For internal JWT rotation, configure matching private and public keys. The issuer binds its algorithm to the validated pair: Ed25519 uses EdDSA and P-384 uses ES384. Deploy compatible readers and publish the new public key before replacing a live signer; non-expiring session credentials require reissuance before removing their old verification key.
+
 ## Overview
 
 The target deployment flow is:

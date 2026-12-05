@@ -5,7 +5,8 @@
 //!
 //! The gateway mints per-sandbox identity tokens (see PR 2 of the
 //! per-sandbox identity series, issue #1354) signed with an Ed25519
-//! keypair generated once at gateway init and persisted alongside the
+//! keypair supported for compatibility. New gateway installations use P-384
+//! keys generated once at initialization and persisted alongside the
 //! existing PKI bundle. The signing key never leaves the gateway; the
 //! public key plus a stable `kid` are consumed by the gateway's own
 //! validator and any future external verifiers.
@@ -19,9 +20,9 @@ use miette::{IntoDiagnostic, Result, WrapErr};
 /// any other replica). The `kid` is published in every minted JWT's
 /// header so the validator can pick the right key after a future rotation.
 pub struct JwtKeyMaterial {
-    /// PKCS#8 PEM-encoded Ed25519 private key.
+    /// PKCS#8 PEM-encoded Ed25519 or P-384 private key.
     pub signing_key_pem: String,
-    /// `SubjectPublicKeyInfo` PEM-encoded Ed25519 public key.
+    /// `SubjectPublicKeyInfo` PEM-encoded matching public key.
     pub public_key_pem: String,
     /// Stable identifier derived from the public key (SHA-256 hex prefix).
     /// Embedded in every minted JWT's `kid` header so future rotation can
@@ -30,7 +31,8 @@ pub struct JwtKeyMaterial {
     pub kid: String,
 }
 
-/// Generate a fresh Ed25519 JWT signing key.
+/// Generate a legacy Ed25519 JWT signing key for compatibility.
+/// New gateway initialization uses [`generate_p384_jwt_key`].
 ///
 /// Output PEM is in the formats `jsonwebtoken` consumes via
 /// `EncodingKey::from_ed_pem` (signing) and `DecodingKey::from_ed_pem`
@@ -40,6 +42,21 @@ pub fn generate_jwt_key() -> Result<JwtKeyMaterial> {
     let keypair = openshell_crypto::pki::generate_jwt_keypair()
         .into_diagnostic()
         .wrap_err("failed to generate Ed25519 JWT signing key")?;
+    key_material(keypair)
+}
+
+/// Generate a P-384 signing key for new gateway installations.
+///
+/// # Errors
+/// Returns an error when the configured cryptography backend cannot create a key.
+pub fn generate_p384_jwt_key() -> Result<JwtKeyMaterial> {
+    let keypair = openshell_crypto::pki::generate_keypair()
+        .into_diagnostic()
+        .wrap_err("failed to generate P-384 JWT signing key")?;
+    key_material(keypair)
+}
+
+fn key_material(keypair: openshell_crypto::pki::KeyPair) -> Result<JwtKeyMaterial> {
     let signing_key_pem = keypair.serialize_pem().into_diagnostic()?;
     let public_key_pem = keypair.public_key_pem();
     let kid = kid_from_public_key_der(&keypair.public_key_der())?;
@@ -74,6 +91,30 @@ fn hex_encode_prefix(bytes: &[u8], n: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn p384_generation_binds_the_private_key_to_a_p384_public_key() {
+        use x509_parser::{pem::parse_x509_pem, prelude::FromDer, x509::SubjectPublicKeyInfo};
+        let material = generate_p384_jwt_key().unwrap();
+        let (_, pem) = parse_x509_pem(material.public_key_pem.as_bytes()).unwrap();
+        let (_, public) = SubjectPublicKeyInfo::from_der(&pem.contents).unwrap();
+        assert_eq!(
+            public
+                .algorithm
+                .parameters
+                .as_ref()
+                .unwrap()
+                .as_oid()
+                .unwrap()
+                .to_id_string(),
+            "1.3.132.0.34"
+        );
+        openshell_crypto::jwt::signing_key_from_pem(
+            material.signing_key_pem.as_bytes(),
+            material.public_key_pem.as_bytes(),
+        )
+        .unwrap();
+    }
 
     #[test]
     fn generate_jwt_key_produces_parseable_pem() {
