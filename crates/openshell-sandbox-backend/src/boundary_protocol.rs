@@ -381,7 +381,7 @@ impl fmt::Debug for SandboxTlsMaterial {
     }
 }
 
-/// Generate a generation-pinned TLS server identity for the Sandbox Protocol.
+/// Generate a generation-pinned P-384 TLS server identity for the Sandbox Protocol.
 ///
 /// The CA private key is local to this function and is discarded after the
 /// server leaf is signed. The JWT, rather than certificate time, determines
@@ -390,7 +390,7 @@ pub fn generate_sandbox_tls_material(
     session_id: SandboxSessionId,
 ) -> Result<SandboxTlsMaterial, BackendError> {
     let server_name = format!("sandbox.{session_id}.openshell.internal");
-    let ca_key = openshell_crypto::pki::generate_keypair_for(&rcgen::PKCS_ED25519)
+    let ca_key = openshell_crypto::pki::generate_keypair()
         .map_err(|error| BackendError::Descriptor(format!("generate sandbox CA key: {error}")))?;
     let mut ca_params = CertificateParams::default();
     ca_params.not_before = rcgen::date_time_ymd(1975, 1, 1);
@@ -404,10 +404,9 @@ pub fn generate_sandbox_tls_material(
         BackendError::Descriptor(format!("generate sandbox CA certificate: {error}"))
     })?;
 
-    let sandbox_key =
-        openshell_crypto::pki::generate_keypair_for(&rcgen::PKCS_ED25519).map_err(|error| {
-            BackendError::Descriptor(format!("generate sandbox TLS server key: {error}"))
-        })?;
+    let sandbox_key = openshell_crypto::pki::generate_keypair().map_err(|error| {
+        BackendError::Descriptor(format!("generate sandbox TLS server key: {error}"))
+    })?;
     let mut sandbox_params = CertificateParams::new(vec![server_name.clone()])
         .map_err(|error| BackendError::Descriptor(format!("build sandbox certificate: {error}")))?;
     sandbox_params.not_before = rcgen::date_time_ymd(1975, 1, 1);
@@ -1958,6 +1957,9 @@ mod tests {
         assert_ne!(first.trust_anchor_pem, second.trust_anchor_pem);
         assert!(first.certificate_chain_pem.contains("BEGIN CERTIFICATE"));
         assert!(first.private_key_pem.contains("BEGIN PRIVATE KEY"));
+        let key = openshell_crypto::pki::KeyPair::from_pem(&first.private_key_pem)
+            .expect("import generated boundary key");
+        assert_eq!(key.algorithm(), &rcgen::PKCS_ECDSA_P384_SHA384);
 
         let debug = format!("{first:?}");
         assert!(!debug.contains(&first.private_key_pem));
