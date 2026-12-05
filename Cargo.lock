@@ -4858,6 +4858,7 @@ dependencies = [
  "openshell-otel",
  "openshell-policy-schema",
  "openshell-spiffe",
+ "p384",
  "prost",
  "prost-types",
  "protoc-bin-vendored",

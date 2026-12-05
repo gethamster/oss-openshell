@@ -178,6 +178,103 @@ fn certificate_default_preserves_imported_keys_and_jwt_algorithm() {
 }
 
 #[test]
+fn controlled_links_accept_256_bit_aead_and_reject_aes128() {
+    init_backend();
+    let certificate = pki::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(certificate.cert.der().clone()).unwrap();
+    let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+        Arc::new(roots.clone()),
+        tls::configuration_provider(),
+    )
+    .build()
+    .unwrap();
+    let private_key = || {
+        rustls::pki_types::PrivatePkcs8KeyDer::from(certificate.key_pair.serialize_der().unwrap())
+            .into()
+    };
+    let original = tls::configuration_provider();
+    for (version, suites) in [
+        (
+            &rustls::version::TLS13,
+            [
+                rustls::CipherSuite::TLS13_AES_256_GCM_SHA384,
+                rustls::CipherSuite::TLS13_CHACHA20_POLY1305_SHA256,
+                rustls::CipherSuite::TLS13_AES_128_GCM_SHA256,
+            ],
+        ),
+        (
+            &rustls::version::TLS12,
+            [
+                rustls::CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+                rustls::CipherSuite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+                rustls::CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+            ],
+        ),
+    ] {
+        for (index, suite) in suites.into_iter().enumerate() {
+            let mut provider = (*original).clone();
+            provider
+                .cipher_suites
+                .retain(|candidate| candidate.suite() == suite);
+            if provider.cipher_suites.is_empty() && index == 1 {
+                // Some OpenSSL configurations do not offer ChaCha20.
+                continue;
+            }
+            assert_eq!(provider.cipher_suites.len(), 1, "missing {suite:?}");
+            provider
+                .kx_groups
+                .retain(|group| group.name() == rustls::NamedGroup::secp384r1);
+            let provider = Arc::new(provider);
+            let peer_client = rustls::ClientConfig::builder_with_provider(provider.clone())
+                .with_protocol_versions(&[version])
+                .unwrap()
+                .with_root_certificates(roots.clone())
+                .with_client_auth_cert(vec![certificate.cert.der().clone()], private_key())
+                .unwrap();
+            let peer_server = rustls::ServerConfig::builder_with_provider(provider)
+                .with_protocol_versions(&[version])
+                .unwrap()
+                .with_client_cert_verifier(verifier.clone())
+                .with_single_cert(vec![certificate.cert.der().clone()], private_key())
+                .unwrap();
+            let controlled_client =
+                tls::try_controlled_client_builder_with_protocol_versions(&[version])
+                    .unwrap()
+                    .with_root_certificates(roots.clone())
+                    .with_client_auth_cert(vec![certificate.cert.der().clone()], private_key())
+                    .unwrap();
+            let controlled_server =
+                tls::try_controlled_server_builder_with_protocol_versions(&[version])
+                    .unwrap()
+                    .with_client_cert_verifier(verifier.clone())
+                    .with_single_cert(vec![certificate.cert.der().clone()], private_key())
+                    .unwrap();
+            for result in [
+                handshake(peer_client, controlled_server, "localhost"),
+                handshake(controlled_client, peer_server, "localhost"),
+            ] {
+                if index == 2 {
+                    assert!(
+                        result.is_err(),
+                        "AES128 must not negotiate on a controlled link"
+                    );
+                } else {
+                    let (client, server) = result.unwrap();
+                    assert_eq!(client.negotiated_cipher_suite().unwrap().suite(), suite);
+                    assert_eq!(server.negotiated_cipher_suite().unwrap().suite(), suite);
+                }
+            }
+        }
+    }
+    assert_eq!(
+        tls::configuration_provider().cipher_suites,
+        original.cipher_suites,
+        "controlled builders must not change the selected provider"
+    );
+}
+
+#[test]
 fn controlled_links_reject_small_curves_and_fall_back_to_p384() {
     init_backend();
     let certificate = pki::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
