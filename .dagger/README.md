@@ -40,14 +40,22 @@ have completed platform and runtime qualification.
 
 ## Retained gateway image
 
-`.dagger/gateway-image.json` packages the already built `0.1.11-system.6`
-Linux AMD64 GNU gateway and Docker/Podman drivers. It takes one frozen
-`binaries` artifact input from native build
-`bcec8cca80032095289e78fe03b1bd5e2f74a03d587b91bcbac6ee0588cad3e7`,
-whose binary source is `2dd0fe2100e3040eafa347b6dc1500cdd2c5aa53`.
-The input must contain its controller `receipt.json` and the three GNU
-archives under `artifacts/`. Their exact digests and sizes are checked before
-extracting the expected regular files. This recipe never invokes Cargo or Nix.
+`.dagger/gateway-image.json` packages the retained Linux AMD64 GNU gateway
+and Docker/Podman drivers. It takes one controller-frozen `binaries` artifact
+input from a successful `oss-openshell-linux-amd64` build of this repository.
+The controller authenticates the receipt hash, build identity and selected
+artifact bindings, then verifies every staged file against those bindings.
+The recipe accepts no separate manual download or release-pin argument.
+
+The input must contain its controller `receipt.json` and exactly the three GNU
+archives under `artifacts/`. The recipe derives the binary source, native build,
+release version, and archive hashes and sizes from that receipt, validates the
+repository, project, platform and version format, and verifies the bytes before
+extracting only the expected regular files. To package another retained native
+release, update the project's frozen artifact input; no recipe change or native
+recompilation is required. The first enrolled input can remain pinned to the
+published `.6` build while newer native releases are qualified separately.
+This recipe never invokes Cargo or Nix.
 
 The existing gateway Dockerfile supplies the pinned Distroless Debian 13 base,
 nonroot user, entrypoint and driver paths. Before retaining the OCI archive,

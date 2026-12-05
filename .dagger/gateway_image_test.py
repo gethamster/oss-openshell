@@ -4,10 +4,12 @@
 import copy
 import importlib.util
 import io
+import json
 from pathlib import Path
 import tarfile
 import tempfile
 import unittest
+from unittest.mock import patch
 
 spec = importlib.util.spec_from_file_location('gateway_image', Path(__file__).with_name('gateway_image.py'))
 recipe = importlib.util.module_from_spec(spec)
@@ -15,29 +17,77 @@ spec.loader.exec_module(recipe)
 
 
 def receipt():
-    return {'build': {'id': recipe.NATIVE_BUILD, 'state': 'succeeded',
-                      'source': {'commit_sha': recipe.BINARY_SOURCE, 'project_id': 'oss-openshell-linux-amd64'},
+    return {'build': {'id': 'a' * 64, 'state': 'succeeded',
+                      'source': {'commit_sha': 'b' * 40, 'project_id': recipe.NATIVE_PROJECT,
+                                 'repository_id': recipe.NATIVE_REPOSITORY},
                       'configuration': {'platform': 'linux/amd64',
-                                        'variables': {'OPENSHELL_VERSION': recipe.VERSION}}},
+                                        'repository_id': recipe.NATIVE_REPOSITORY,
+                                        'variables': {'OPENSHELL_VERSION': '0.1.11-system.6'}}},
             'result': {'outcome': {'status': 'succeeded', 'artifacts': [
-                {'name': name + '-x86_64-unknown-linux-gnu.tar.gz', 'sha256': digest, 'size': size}
-                for name, (digest, size) in recipe.ARCHIVES.items()]}}}
+                {'name': name + '-x86_64-unknown-linux-gnu.tar.gz', 'sha256': 'c' * 64, 'size': 123}
+                for name in recipe.BINARIES]}}}
 
 
 class InputTests(unittest.TestCase):
-    def test_receipt_rejects_other_source_version_build_or_archive(self):
+    def test_receipt_rejects_other_repository_project_platform_or_invalid_binding(self):
         recipe.validate_receipt(receipt())
         for mutate in (
-            lambda row: row['build']['source'].update(commit_sha='1' * 40),
-            lambda row: row['build'].update(id='1' * 64),
-            lambda row: row['build']['configuration']['variables'].update(OPENSHELL_VERSION='0.1.11-system.7'),
-            lambda row: row['result']['outcome']['artifacts'][0].update(sha256='1' * 64),
+            lambda row: row['build']['source'].update(repository_id='another-repository'),
+            lambda row: row['build']['source'].update(project_id='another-project'),
+            lambda row: row['build']['source'].update(commit_sha='invalid'),
+            lambda row: row['build'].update(id='invalid'),
+            lambda row: row['build'].update(state='running'),
+            lambda row: row['build']['configuration'].update(platform='linux/arm64'),
+            lambda row: row['build']['configuration']['variables'].update(OPENSHELL_VERSION='latest'),
+            lambda row: row['result']['outcome']['artifacts'][0].update(sha256='invalid'),
+            lambda row: row['result']['outcome']['artifacts'][0].update(size=0),
+            lambda row: row['result']['outcome']['artifacts'].pop(),
             lambda row: row['result']['outcome']['artifacts'].append(row['result']['outcome']['artifacts'][0]),
         ):
             changed = copy.deepcopy(receipt())
             mutate(changed)
             with self.assertRaises(ValueError):
                 recipe.validate_receipt(changed)
+
+    def test_next_release_uses_frozen_receipt_without_recipe_change_and_rejects_changed_bytes(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source, inputs = root / 'source', root / 'inputs'
+            artifacts = inputs / 'binaries/artifacts'
+            artifacts.mkdir(parents=True)
+            (source / 'deploy/docker').mkdir(parents=True)
+            (source / 'deploy/docker/Dockerfile.gateway').write_text(
+                'ARG GATEWAY_BASE_IMAGE=gcr.io/distroless/cc-debian13:nonroot@sha256:' + '0' * 64 + '\n')
+            for name in ('LICENSE', 'LICENSE-UPSTREAM'):
+                (source / name).write_bytes(b'license')
+            for release, commit in (('0.1.11-system.6', 'd' * 40), ('0.1.11-system.7', 'e' * 40)):
+                native = receipt()
+                native['build']['id'] = recipe.hashlib.sha256(release.encode()).hexdigest()
+                native['build']['source']['commit_sha'] = commit
+                native['build']['configuration']['variables']['OPENSHELL_VERSION'] = release
+                for row, binary in zip(native['result']['outcome']['artifacts'], recipe.BINARIES):
+                    archive = artifacts / row['name']
+                    with tarfile.open(archive, 'w:gz') as output:
+                        for name in ('bin/' + binary, 'LICENSE', 'LICENSE-UPSTREAM'):
+                            contents = release.encode() if name.startswith('bin/') else b'license'
+                            member = tarfile.TarInfo(name)
+                            member.size = len(contents)
+                            output.addfile(member, io.BytesIO(contents))
+                    row.update(sha256=recipe.digest(archive), size=archive.stat().st_size)
+                (inputs / 'binaries/receipt.json').write_text(json.dumps(native))
+                with patch.object(recipe, 'elf_details', return_value={'interpreter': '/loader', 'needed': []}):
+                    recipe.stage(inputs, source, root / release, json.dumps({'commit_sha': 'f' * 40}))
+                result = json.loads((root / release / 'gateway-image-inputs.json').read_text())
+                self.assertEqual(result['version'], release)
+                self.assertEqual(result['binary_source'], commit)
+                self.assertEqual(result['native_build_id'], native['build']['id'])
+                self.assertEqual(result['native_receipt_sha256'], recipe.digest(inputs / 'binaries/receipt.json'))
+                self.assertEqual([row['archive_sha256'] for row in result['binaries']],
+                                 [row['sha256'] for row in native['result']['outcome']['artifacts']])
+                archive.write_bytes(b'changed')
+                with patch.object(recipe, 'elf_details', return_value={}):
+                    with self.assertRaisesRegex(ValueError, 'archive bytes differ'):
+                        recipe.stage(inputs, source, root / (release + '-corrupt'), json.dumps({'commit_sha': 'f' * 40}))
 
     def test_only_expected_regular_files_are_extracted(self):
         with tempfile.TemporaryDirectory() as temporary:

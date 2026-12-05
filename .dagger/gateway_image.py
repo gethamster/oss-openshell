@@ -10,14 +10,9 @@ import subprocess
 import sys
 import tarfile
 
-BINARY_SOURCE = '2dd0fe2100e3040eafa347b6dc1500cdd2c5aa53'
-NATIVE_BUILD = 'bcec8cca80032095289e78fe03b1bd5e2f74a03d587b91bcbac6ee0588cad3e7'
-VERSION = '0.1.11-system.6'
-ARCHIVES = {
-    'openshell-gateway': ('77486b80791de17f44fe5912bbaec6f93e92cc1ce37d5f8a1acecda17df019b3', 45392347),
-    'openshell-driver-docker': ('f86068d1de91b3bed08b5f1d6d088020430f76892fd83942486ef7cf82ad7b43', 7263465),
-    'openshell-driver-podman': ('6467f2f6fc4f4cd7abbfc64ef5343c9c0765e968bc28f8c16624bc22c49b2560', 5948471),
-}
+NATIVE_PROJECT = 'oss-openshell-linux-amd64'
+NATIVE_REPOSITORY = '100c77cc-3a7d-4d99-bd39-42675672906c'
+BINARIES = ('openshell-gateway', 'openshell-driver-docker', 'openshell-driver-podman')
 
 
 def digest(path):
@@ -26,20 +21,36 @@ def digest(path):
 
 
 def validate_receipt(value):
+    """Validate the receipt authenticated by the controller's frozen artifact input."""
     build, result = value['build'], value['result']
-    if (build['id'] != NATIVE_BUILD or build['state'] != 'succeeded'
-            or build['source']['commit_sha'] != BINARY_SOURCE
-            or build['source']['project_id'] != 'oss-openshell-linux-amd64'
-            or build['configuration']['platform'] != 'linux/amd64'
-            or build['configuration']['variables'] != {'OPENSHELL_VERSION': VERSION}
+    source, configuration = build['source'], build['configuration']
+    variables = configuration['variables']
+    version = variables.get('OPENSHELL_VERSION', '')
+    if (not re.fullmatch('[a-f0-9]{64}', build['id']) or build['state'] != 'succeeded'
+            or not re.fullmatch('[a-f0-9]{40}', source['commit_sha'])
+            or source['project_id'] != NATIVE_PROJECT
+            or source['repository_id'] != NATIVE_REPOSITORY
+            or configuration['repository_id'] != NATIVE_REPOSITORY
+            or configuration['platform'] != 'linux/amd64'
+            or set(variables) != {'OPENSHELL_VERSION'}
+            or not re.fullmatch(r'0\.1\.(?:0|[1-9][0-9]*)-system\.[1-9][0-9]*', version)
             or result['outcome']['status'] != 'succeeded'):
-        raise ValueError('The gateway image requires its exact successful native build')
+        raise ValueError('The gateway image requires an authenticated successful native build')
     artifacts = result['outcome']['artifacts']
-    for binary, (sha256, size) in ARCHIVES.items():
+    archives = {}
+    for binary in BINARIES:
         name = binary + '-x86_64-unknown-linux-gnu.tar.gz'
-        if [row for row in artifacts if row['name'] == name] != [
-                {'name': name, 'sha256': sha256, 'size': size}]:
-            raise ValueError('Native archive receipt differs: ' + name)
+        rows = [row for row in artifacts if row['name'] == name]
+        if len(rows) != 1:
+            raise ValueError('Native archive receipt must contain one entry: ' + name)
+        row = rows[0]
+        if (set(row) != {'name', 'sha256', 'size'}
+                or not re.fullmatch('[a-f0-9]{64}', row['sha256'])
+                or type(row['size']) is not int or not 0 < row['size'] <= 160 * 1024 * 1024):
+            raise ValueError('Invalid native archive binding: ' + name)
+        archives[binary] = (row['sha256'], row['size'])
+    return {'binary_source': source['commit_sha'], 'native_build_id': build['id'],
+            'version': version, 'archives': archives}
 
 
 def extract(archive, binary, destination):
@@ -81,7 +92,10 @@ def stage(inputs, source, output, identity):
     if {path.name for path in inputs.iterdir()} != {'binaries'}:
         raise ValueError('Exactly one frozen binaries input is required')
     retained = inputs / 'binaries'
-    validate_receipt(json.loads((retained / 'receipt.json').read_text()))
+    pins = validate_receipt(json.loads((retained / 'receipt.json').read_text()))
+    expected_names = {binary + '-x86_64-unknown-linux-gnu.tar.gz' for binary in BINARIES}
+    if {path.name for path in (retained / 'artifacts').iterdir()} != expected_names:
+        raise ValueError('Frozen binaries input must contain exactly the three GNU archives')
     dockerfile = source / 'deploy/docker/Dockerfile.gateway'
     base = re.search(r'^ARG GATEWAY_BASE_IMAGE=(\S+)$', dockerfile.read_text(), re.M)
     if not base or not re.fullmatch(r'gcr.io/distroless/cc-debian13:nonroot@sha256:[a-f0-9]{64}', base[1]):
@@ -91,10 +105,10 @@ def stage(inputs, source, output, identity):
     staged.mkdir(parents=True)
     shutil.copyfile(dockerfile, context / 'deploy/docker/Dockerfile.gateway')
     records = []
-    for binary, (sha256, size) in ARCHIVES.items():
+    for binary, (sha256, size) in pins['archives'].items():
         name = binary + '-x86_64-unknown-linux-gnu.tar.gz'
         archive = retained / 'artifacts' / name
-        if archive.stat().st_size != size or digest(archive) != sha256:
+        if archive.is_symlink() or not archive.is_file() or archive.stat().st_size != size or digest(archive) != sha256:
             raise ValueError('Native archive bytes differ: ' + name)
         unpacked = output / binary
         extract(archive, binary, unpacked)
@@ -110,8 +124,9 @@ def stage(inputs, source, output, identity):
                 shutil.copyfile(license_path, context / license_name)
         records.append({'name': binary, 'archive': name, 'archive_sha256': sha256,
                         'archive_size': size, 'binary_sha256': digest(executable), **details})
-    receipt = {'schema_version': 1, 'wrapper_source': wrapper, 'binary_source': BINARY_SOURCE,
-               'native_build_id': NATIVE_BUILD, 'version': VERSION, 'platform': 'linux/amd64',
+    receipt = {'schema_version': 1, 'wrapper_source': wrapper, 'binary_source': pins['binary_source'],
+               'native_build_id': pins['native_build_id'], 'version': pins['version'],
+               'native_receipt_sha256': digest(retained / 'receipt.json'), 'platform': 'linux/amd64',
                'base_image': base[1], 'binaries': records}
     (output / 'gateway-image-inputs.json').write_text(json.dumps(receipt, sort_keys=True) + '\n')
 
