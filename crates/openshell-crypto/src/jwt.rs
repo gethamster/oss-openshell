@@ -107,3 +107,36 @@ pub fn verification_key_from_pem(pem: &[u8]) -> jsonwebtoken::errors::Result<Ver
         public_key,
     })
 }
+
+/// Load an internal signing key and bind it to its matching public key and algorithm.
+///
+/// # Errors
+/// Rejects unsupported curves, malformed keys and mismatched private/public pairs.
+pub fn signing_key_from_pem(
+    private_pem: &[u8],
+    public_pem: &[u8],
+) -> jsonwebtoken::errors::Result<(jsonwebtoken::Algorithm, jsonwebtoken::EncodingKey)> {
+    use jsonwebtoken::{Algorithm, EncodingKey, errors::ErrorKind};
+
+    let invalid = || ErrorKind::InvalidKeyFormat;
+    if private_pem.len() > 16 * 1024 {
+        return Err(invalid().into());
+    }
+    let private =
+        crate::pki::KeyPair::from_pem(std::str::from_utf8(private_pem).map_err(|_| invalid())?)
+            .map_err(|_| invalid())?;
+    let derived = verification_key_from_pem(private.public_key_pem().as_bytes())?;
+    let public = verification_key_from_pem(public_pem)?;
+    if derived.algorithm() != public.algorithm()
+        || derived.public_key_bytes() != public.public_key_bytes()
+    {
+        return Err(invalid().into());
+    }
+    let algorithm = public.algorithm();
+    let key = match algorithm {
+        Algorithm::EdDSA => EncodingKey::from_ed_pem(private_pem)?,
+        Algorithm::ES384 => EncodingKey::from_ec_pem(private_pem)?,
+        _ => return Err(invalid().into()),
+    };
+    Ok((algorithm, key))
+}

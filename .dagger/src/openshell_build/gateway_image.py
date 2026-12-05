@@ -12,6 +12,13 @@ RECEIPT = 'gateway-image-receipt.json'
 PREFIX = 'dev.tryhamster.openshell.'
 
 
+def immutable_reference(destination, tag, reference):
+    pattern = re.escape(destination) + '(?::' + re.escape(tag) + ')?@sha256:[a-f0-9]{64}'
+    if not re.fullmatch(pattern, reference):
+        raise ValueError('Registry did not return the expected immutable gateway image digest')
+    return destination + '@' + reference.rsplit('@', 1)[1]
+
+
 async def build(source, platform, source_identity, artifact_inputs):
     if platform != 'linux/amd64':
         raise ValueError('The retained gateway image requires Linux AMD64')
@@ -79,10 +86,9 @@ async def publish(platform, artifacts, execution, registry_token, secret_version
             or labels.get(PREFIX + 'native-build') != receipt['native_build_id']
             or labels.get(PREFIX + 'native-receipt-sha256') != receipt['native_receipt_sha256']):
         raise ValueError('Retained image labels differ from wrapper and binary provenance')
+    tag = commit + '-amd64-' + build_id
     reference = await image.with_registry_auth(destination.split('/', 1)[0], 'oauth2accesstoken', registry_token).publish(
-        destination + ':' + commit + '-amd64-' + build_id)
-    if not re.fullmatch(re.escape(destination) + r'(?::[a-f0-9-]+)?@sha256:[a-f0-9]{64}', reference):
-        raise ValueError('Registry did not return an immutable gateway image digest')
-    return json.dumps({'image': destination + '@' + reference.rsplit('@', 1)[1],
+        destination + ':' + tag)
+    return json.dumps({'image': immutable_reference(destination, tag, reference),
                        'wrapper_source': commit, 'binary_source': receipt['binary_source'],
                        'native_build_id': receipt['native_build_id']}, sort_keys=True)

@@ -6,6 +6,48 @@ mod common;
 use openshell_crypto::{jwt, pki};
 
 #[test]
+fn internal_signing_keys_require_matching_pairs_and_bind_the_algorithm() {
+    #[cfg(feature = "openssl")]
+    common::init_openssl();
+    for key in [
+        pki::generate_jwt_keypair().unwrap(),
+        pki::generate_keypair().unwrap(),
+    ] {
+        let private = key.serialize_pem().unwrap();
+        let public = key.public_key_pem();
+        let verification = jwt::verification_key_from_pem(public.as_bytes()).unwrap();
+        let (algorithm, signing) =
+            jwt::signing_key_from_pem(private.as_bytes(), public.as_bytes()).unwrap();
+        assert_eq!(algorithm, verification.algorithm());
+        let token = jwt::encode(
+            &jsonwebtoken::Header::new(algorithm),
+            &serde_json::json!({"exp":4000000000_u64}),
+            &signing,
+        )
+        .unwrap();
+        jwt::decode::<serde_json::Value>(
+            &token,
+            verification.decoding_key(),
+            &jsonwebtoken::Validation::new(algorithm),
+        )
+        .unwrap();
+        let other = pki::generate_keypair().unwrap();
+        assert!(
+            jwt::signing_key_from_pem(private.as_bytes(), other.public_key_pem().as_bytes())
+                .is_err()
+        );
+    }
+    let unsupported = pki::generate_keypair_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    assert!(
+        jwt::signing_key_from_pem(
+            unsupported.serialize_pem().unwrap().as_bytes(),
+            unsupported.public_key_pem().as_bytes()
+        )
+        .is_err()
+    );
+}
+
+#[test]
 fn internal_verification_keys_bind_algorithms_and_reject_other_curves_and_formats() {
     #[cfg(feature = "openssl")]
     common::init_openssl();

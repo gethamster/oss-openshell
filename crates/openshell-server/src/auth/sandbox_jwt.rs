@@ -10,7 +10,7 @@
 //! typed credentials for supervisor middleware and gateway interceptors and
 //! publishes the corresponding JWKS metadata.
 //!
-//! Writers remain `EdDSA` (Ed25519). Internal readers bind EdDSA or ES384
+//! Internal signers and readers bind EdDSA or ES384
 //! to each trusted public key to prevent algorithm-confusion attacks.
 
 use super::authenticator::{AuthFailureReason, AuthMechanism};
@@ -19,7 +19,7 @@ use super::principal::{Principal, SandboxIdentitySource, SandboxPrincipal};
 use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use jsonwebtoken::{Algorithm, EncodingKey, Header, decode_header};
-use openshell_crypto::jwt::{encode, verification_key_from_pem};
+use openshell_crypto::jwt::{encode, signing_key_from_pem, verification_key_from_pem};
 pub use openshell_extension_core::{
     EXTENSION_JWT_TYP, ExtensionAudience, ExtensionCallerKind, ExtensionJwtClaims,
     MAX_EXTENSION_TOKEN_TTL,
@@ -76,6 +76,7 @@ pub struct GatewayJwk {
 /// Mints typed extension JWTs and publishes their verification metadata.
 pub struct ExtensionJwtIssuer {
     encoding_key: EncodingKey,
+    algorithm: Algorithm,
     kid: String,
     issuer: String,
     gateway_audience: String,
@@ -135,16 +136,10 @@ impl SandboxSessionJwtAuthority {
         gateway_id: &str,
         ttl: Option<Duration>,
     ) -> Result<Self, String> {
-        if verification_key_from_pem(public_key_pem)
-            .map_err(|_| "invalid session verification key")?
-            .algorithm()
-            != Algorithm::EdDSA
-        {
-            return Err("the Ed25519 session issuer requires an Ed25519 public key".into());
-        }
         let clock = Arc::new(SystemJwtClock);
-        let issuer = SessionJwtIssuer::from_ed25519_pem(
+        let issuer = SessionJwtIssuer::from_pem(
             signing_key_pem,
+            public_key_pem,
             key_id.clone(),
             gateway_id,
             ttl,
@@ -425,15 +420,13 @@ impl ExtensionJwtIssuer {
             return Err("gateway token TTL must be positive".to_string());
         }
 
-        let encoding_key = EncodingKey::from_ed_pem(signing_key_pem)
-            .map_err(|e| format!("failed to parse Ed25519 signing key PEM: {e}"))?;
+        let (algorithm, encoding_key) = signing_key_from_pem(signing_key_pem, public_key_pem)
+            .map_err(|_| "invalid extension signing key pair".to_string())?;
         let jwks = GatewayJwks::from_public_key_pem(public_key_pem, kid.clone())?;
-        if jwks.keys[0].alg != "EdDSA" {
-            return Err("the Ed25519 extension issuer requires an Ed25519 public key".into());
-        }
         let identity = format!("openshell-gateway:{gateway_id}");
         Ok(Self {
             encoding_key,
+            algorithm,
             kid,
             issuer: identity.clone(),
             gateway_audience: identity,
@@ -515,7 +508,7 @@ impl ExtensionJwtIssuer {
             caller_kind,
             sandbox_id,
         };
-        let mut header = Header::new(Algorithm::EdDSA);
+        let mut header = Header::new(self.algorithm);
         header.kid = Some(self.kid.clone());
         // Explicit typing so an extension that requires this `typ` cannot be
         // handed a sandbox-to-gateway bootstrap token signed by the same key.
@@ -614,6 +607,62 @@ mod tests {
 
     fn extension_audience(value: &str) -> ExtensionAudience {
         ExtensionAudience::new(value).expect("valid extension audience")
+    }
+
+    #[test]
+    fn p384_key_pair_mints_and_verifies_extension_and_launch_tokens() {
+        let key = openshell_crypto::pki::generate_keypair().unwrap();
+        let private = key.serialize_pem().unwrap();
+        let public = key.public_key_pem();
+        let issuer = ExtensionJwtIssuer::from_pem(
+            private.as_bytes(),
+            public.as_bytes(),
+            "p384".into(),
+            "gateway-a",
+            Duration::from_mins(15),
+        )
+        .unwrap();
+        assert_eq!(issuer.jwks.keys[0].alg, "ES384");
+        let audience = extension_audience("urn:openshell:extension:middleware:scanner");
+        let token = issuer
+            .mint_extension_token(
+                &audience,
+                ExtensionCallerKind::Gateway,
+                None,
+                Duration::from_mins(5),
+            )
+            .unwrap();
+        assert_eq!(
+            jsonwebtoken::decode_header(&token.token).unwrap().alg,
+            Algorithm::ES384
+        );
+        let mut validation = Validation::new(Algorithm::ES384);
+        validation.set_issuer(&["openshell-gateway:gateway-a"]);
+        validation.set_audience(&[audience.as_str()]);
+        decode::<ExtensionJwtClaims>(
+            &token.token,
+            &DecodingKey::from_ec_pem(public.as_bytes()).unwrap(),
+            &validation,
+        )
+        .unwrap();
+        let authority = SandboxSessionJwtAuthority::from_pem(
+            private.as_bytes(),
+            public.as_bytes(),
+            "p384".into(),
+            "gateway-a",
+            None,
+        )
+        .unwrap();
+        let identity = crate::auth::sandbox_session::PersistedSandboxIdentity::new().unwrap();
+        let launch = authority
+            .mint_persisted_launch("sandbox-a", &identity)
+            .unwrap();
+        assert_eq!(
+            jsonwebtoken::decode_header(launch.supervisor.gateway_token.expose_secret())
+                .unwrap()
+                .alg,
+            Algorithm::ES384
+        );
     }
 
     #[test]
@@ -866,7 +915,7 @@ mod tests {
     }
 
     #[test]
-    fn jwks_formats_p384_but_existing_issuers_stay_ed25519() {
+    fn jwks_formats_p384_and_issuers_reject_mismatched_keys() {
         let ec = openshell_crypto::pki::generate_keypair().unwrap();
         let public = ec.public_key_pem();
         let jwks = GatewayJwks::from_public_key_pem(public.as_bytes(), "new".into()).unwrap();

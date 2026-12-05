@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::jwt::{JwtKeyMaterial, generate_jwt_key};
+use crate::jwt::{JwtKeyMaterial, generate_p384_jwt_key};
 use miette::{IntoDiagnostic, Result, WrapErr};
 use rcgen::{
     BasicConstraints, CertificateParams, DnType, IsCa, KeyUsagePurpose, SanType, string::Ia5String,
@@ -18,9 +18,9 @@ pub struct PkiBundle {
     pub server_key_pem: String,
     pub client_cert_pem: String,
     pub client_key_pem: String,
-    /// PKCS#8 PEM Ed25519 private key for minting per-sandbox JWTs.
+    /// PKCS#8 PEM P-384 private key for minting per-sandbox JWTs.
     pub jwt_signing_key_pem: String,
-    /// SPKI PEM Ed25519 public key, paired with `jwt_signing_key_pem`.
+    /// SPKI PEM P-384 public key, paired with `jwt_signing_key_pem`.
     pub jwt_public_key_pem: String,
     /// Stable identifier embedded in the `kid` header of every minted JWT.
     pub jwt_key_id: String,
@@ -112,12 +112,12 @@ pub fn generate_pki(extra_sans: &[String]) -> Result<PkiBundle> {
             .into_diagnostic()
             .wrap_err("failed to sign client certificate")?;
 
-    // --- JWT signing key (Ed25519, used to mint per-sandbox identity tokens) ---
+    // --- JWT signing key (P-384, used to mint per-sandbox identity tokens) ---
     let JwtKeyMaterial {
         signing_key_pem: jwt_signing_key_pem,
         public_key_pem: jwt_public_key_pem,
         kid: jwt_key_id,
-    } = generate_jwt_key().wrap_err("failed to generate JWT signing key")?;
+    } = generate_p384_jwt_key().wrap_err("failed to generate JWT signing key")?;
 
     Ok(PkiBundle {
         ca_cert_pem: ca_cert.pem(),
