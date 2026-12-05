@@ -36,8 +36,8 @@ mod session {
     use std::sync::Arc;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-    use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation, decode_header};
-    use openshell_crypto::jwt::{decode, encode};
+    use jsonwebtoken::{Algorithm, EncodingKey, Header, Validation, decode_header};
+    use openshell_crypto::jwt::{VerificationKey, decode, encode, verification_key_from_pem};
     use serde::{Deserialize, Serialize};
     use uuid::Uuid;
     use zeroize::Zeroizing;
@@ -1029,7 +1029,7 @@ mod session {
 
     /// Strict verifier used by either the gateway or the Sandbox Protocol.
     pub struct SessionJwtVerifier {
-        keys: BTreeMap<String, DecodingKey>,
+        keys: BTreeMap<String, VerificationKey>,
         issuer: String,
         profile: SessionTokenProfile,
         clock: Arc<dyn JwtClock>,
@@ -1175,7 +1175,7 @@ mod session {
     /// Strict gateway-side verifier of supervisor tokens. Accepts only the
     /// supervisor profile signed by this gateway for this gateway.
     pub struct SupervisorJwtVerifier {
-        keys: BTreeMap<String, DecodingKey>,
+        keys: BTreeMap<String, VerificationKey>,
         issuer: String,
         subject: String,
         clock: Arc<dyn JwtClock>,
@@ -1240,11 +1240,11 @@ mod session {
 
     fn parse_verification_keys(
         keys: impl IntoIterator<Item = SessionVerificationKey>,
-    ) -> Result<BTreeMap<String, DecodingKey>, SessionJwtError> {
+    ) -> Result<BTreeMap<String, VerificationKey>, SessionJwtError> {
         let mut parsed = BTreeMap::new();
         for key in keys {
             let key_id = validate_key_id(key.key_id)?;
-            let decoding_key = DecodingKey::from_ed_pem(&key.public_key_pem)
+            let decoding_key = verification_key_from_pem(&key.public_key_pem)
                 .map_err(|_| SessionJwtError::InvalidVerificationKey)?;
             if parsed.insert(key_id, decoding_key).is_some() {
                 return Err(SessionJwtError::DuplicateKeyId);
@@ -1256,18 +1256,18 @@ mod session {
         Ok(parsed)
     }
 
-    /// Check the header (`EdDSA` only, exact `typ`, known `kid`) and the
+    /// Check the header (key-bound algorithm, exact `typ`, known `kid`) and the
     /// signature, then decode the claims. Time and audience are validated by
     /// the caller against its own clock and profile.
     fn decode_signed<T: serde::de::DeserializeOwned>(
-        keys: &BTreeMap<String, DecodingKey>,
+        keys: &BTreeMap<String, VerificationKey>,
         token: &str,
         token_type: &str,
         required_claims: &[&str],
     ) -> Result<T, SessionJwtError> {
         install_crypto_provider();
         let header = decode_header(token).map_err(|_| SessionJwtError::InvalidToken)?;
-        if header.alg != Algorithm::EdDSA {
+        if !matches!(header.alg, Algorithm::EdDSA | Algorithm::ES384) {
             return Err(SessionJwtError::WrongAlgorithm);
         }
         if header.typ.as_deref() != Some(token_type) {
@@ -1275,12 +1275,15 @@ mod session {
         }
         let key_id = header.kid.ok_or(SessionJwtError::MissingKeyId)?;
         let key = keys.get(&key_id).ok_or(SessionJwtError::UnknownKeyId)?;
-        let mut validation = Validation::new(Algorithm::EdDSA);
-        validation.algorithms = vec![Algorithm::EdDSA];
+        if header.alg != key.algorithm() {
+            return Err(SessionJwtError::WrongAlgorithm);
+        }
+        let mut validation = Validation::new(key.algorithm());
+        validation.algorithms = vec![key.algorithm()];
         validation.validate_exp = false;
         validation.validate_aud = false;
         validation.set_required_spec_claims(required_claims);
-        Ok(decode::<T>(token, key, &validation)
+        Ok(decode::<T>(token, key.decoding_key(), &validation)
             .map_err(|_| SessionJwtError::InvalidToken)?
             .claims)
     }
@@ -1349,7 +1352,7 @@ mod session {
         TokenUnavailable,
         #[error("session token is invalid")]
         InvalidToken,
-        #[error("session token algorithm must be EdDSA")]
+        #[error("session token algorithm does not match its verification key")]
         WrongAlgorithm,
         #[error("session token type is invalid")]
         WrongTokenType,
@@ -1533,6 +1536,158 @@ mod tests {
                 auth_epoch: CredentialEpoch::new(1).expect("auth epoch"),
             };
             (issuer, gateway, sandbox, identity)
+        }
+
+        fn resign(token: &str, key: &openshell_crypto::pki::KeyPair, kid: &str) -> String {
+            use base64::Engine;
+            let body = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(token.split('.').nth(1).unwrap())
+                .unwrap();
+            let claims: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let mut header = jsonwebtoken::decode_header(token).unwrap();
+            header.alg = Algorithm::ES384;
+            header.kid = Some(kid.into());
+            encode(
+                &header,
+                &claims,
+                &EncodingKey::from_ec_pem(key.serialize_pem().unwrap().as_bytes()).unwrap(),
+            )
+            .unwrap()
+        }
+
+        #[test]
+        fn mixed_internal_keys_accept_es384_without_changing_ed25519_writers() {
+            let ed = openshell_crypto::pki::generate_jwt_keypair().unwrap();
+            let ec = openshell_crypto::pki::generate_keypair().unwrap();
+            let clock: Arc<dyn JwtClock> = Arc::new(FixedClock(1_900_000_000));
+            let issuer = SessionJwtIssuer::from_ed25519_pem(
+                ed.serialize_pem().unwrap().as_bytes(),
+                "old",
+                "test",
+                None,
+                clock.clone(),
+            )
+            .unwrap();
+            let keys = vec![
+                SessionVerificationKey {
+                    key_id: "old".into(),
+                    public_key_pem: ed.public_key_pem().into_bytes(),
+                },
+                SessionVerificationKey {
+                    key_id: "new".into(),
+                    public_key_pem: ec.public_key_pem().into_bytes(),
+                },
+            ];
+            let gateway = SessionJwtVerifier::new(
+                "test",
+                SessionTokenProfile::Gateway,
+                keys.clone(),
+                clock.clone(),
+            )
+            .unwrap();
+            let sandbox = SessionJwtVerifier::new(
+                "test",
+                SessionTokenProfile::Sandbox,
+                keys.clone(),
+                clock.clone(),
+            )
+            .unwrap();
+            let supervisor = SupervisorJwtVerifier::new("test", keys, clock).unwrap();
+            let identity = SandboxRuntimeIdentity {
+                sandbox_id: SandboxId::parse("sandbox-a").unwrap(),
+                runtime_generation: SandboxGenerationId::parse("generation-1").unwrap(),
+                auth_epoch: CredentialEpoch::new(1).unwrap(),
+            };
+            let pair = issuer.mint_pair(&identity).unwrap();
+            for (reader, token) in [
+                (&gateway, pair.gateway.token.expose_secret()),
+                (&sandbox, pair.sandbox.token.expose_secret()),
+            ] {
+                assert_eq!(
+                    jsonwebtoken::decode_header(token).unwrap().alg,
+                    Algorithm::EdDSA
+                );
+                assert_eq!(reader.verify(token).unwrap().expires_at, 0);
+                let signed = resign(token, &ec, "new");
+                assert_eq!(reader.verify(&signed).unwrap().expires_at, 0);
+                assert_eq!(
+                    reader.verify(&resign(token, &ec, "old")),
+                    Err(SessionJwtError::WrongAlgorithm)
+                );
+                assert_eq!(
+                    reader.verify(&resign(token, &ec, "missing")),
+                    Err(SessionJwtError::UnknownKeyId)
+                );
+            }
+            let supervisor_token = issuer
+                .mint_supervisor_token(std::time::Duration::from_mins(5))
+                .unwrap();
+            assert!(
+                supervisor
+                    .verify(supervisor_token.token.expose_secret())
+                    .is_ok()
+            );
+            assert!(
+                supervisor
+                    .verify(&resign(supervisor_token.token.expose_secret(), &ec, "new"))
+                    .is_ok()
+            );
+            assert!(
+                gateway
+                    .verify(&resign(supervisor_token.token.expose_secret(), &ec, "new"))
+                    .is_err()
+            );
+            assert!(
+                sandbox
+                    .verify(&resign(pair.gateway.token.expose_secret(), &ec, "new"))
+                    .is_err()
+            );
+            let grant = issuer
+                .mint_supervisor_takeover(&takeover(2), std::time::Duration::from_mins(5))
+                .unwrap();
+            let new_grant = resign(grant.token.expose_secret(), &ec, "new");
+            assert_eq!(
+                sandbox
+                    .verify_supervisor_takeover(&new_grant)
+                    .unwrap()
+                    .takeover,
+                takeover(2)
+            );
+            assert!(gateway.verify_supervisor_takeover(&new_grant).is_err());
+            assert!(sandbox.verify(&new_grant).is_err());
+
+            use base64::Engine;
+            let original: serde_json::Value = serde_json::from_slice(
+                &base64::engine::general_purpose::URL_SAFE_NO_PAD
+                    .decode(
+                        pair.gateway
+                            .token
+                            .expose_secret()
+                            .split('.')
+                            .nth(1)
+                            .unwrap(),
+                    )
+                    .unwrap(),
+            )
+            .unwrap();
+            let mut header =
+                jsonwebtoken::decode_header(pair.gateway.token.expose_secret()).unwrap();
+            header.alg = Algorithm::ES384;
+            header.kid = Some("new".into());
+            let key = EncodingKey::from_ec_pem(ec.serialize_pem().unwrap().as_bytes()).unwrap();
+            for (name, value) in [
+                ("iss", serde_json::json!("other")),
+                ("aud", serde_json::json!("other")),
+                ("sub", serde_json::json!("other")),
+                ("iat", serde_json::json!(1_900_000_500)),
+                ("exp", serde_json::json!(1)),
+                ("jti", serde_json::Value::Null),
+            ] {
+                let mut claims = original.clone();
+                claims[name] = value;
+                let invalid = encode(&header, &claims, &key).unwrap();
+                assert!(gateway.verify(&invalid).is_err(), "invalid {name}");
+            }
         }
 
         #[test]

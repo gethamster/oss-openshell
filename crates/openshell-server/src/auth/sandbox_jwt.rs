@@ -10,8 +10,8 @@
 //! typed credentials for supervisor middleware and gateway interceptors and
 //! publishes the corresponding JWKS metadata.
 //!
-//! Algorithm: `EdDSA` (Ed25519). Pinned via `Validation::algorithms` to
-//! prevent algorithm-confusion attacks.
+//! Writers remain `EdDSA` (Ed25519). Internal readers bind EdDSA or ES384
+//! to each trusted public key to prevent algorithm-confusion attacks.
 
 use super::authenticator::{AuthFailureReason, AuthMechanism};
 use super::authenticator::{AuthRejection, Authentication, Authenticator, bearer_credential};
@@ -19,12 +19,11 @@ use super::principal::{Principal, SandboxIdentitySource, SandboxPrincipal};
 use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use jsonwebtoken::{Algorithm, EncodingKey, Header, decode_header};
-use openshell_crypto::jwt::encode;
+use openshell_crypto::jwt::{encode, verification_key_from_pem};
 pub use openshell_extension_core::{
     EXTENSION_JWT_TYP, ExtensionAudience, ExtensionCallerKind, ExtensionJwtClaims,
     MAX_EXTENSION_TOKEN_TTL,
 };
-use rustls::pki_types::pem::{PemObject, SectionKind};
 use serde::Serialize;
 use sha2::{Digest as _, Sha256};
 use std::{
@@ -33,7 +32,6 @@ use std::{
 };
 use tonic::Status;
 use tracing::warn;
-use x509_parser::{oid_registry::OID_SIG_ED25519, prelude::FromDer, x509::SubjectPublicKeyInfo};
 
 use openshell_core::SandboxSessionId;
 use openshell_core::jwt::{
@@ -61,7 +59,7 @@ pub struct GatewayJwks {
     pub keys: Vec<GatewayJwk>,
 }
 
-/// Ed25519 public key entry in the gateway JWKS.
+/// Algorithm-bound public key entry in the gateway JWKS.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct GatewayJwk {
     pub kty: &'static str,
@@ -71,6 +69,8 @@ pub struct GatewayJwk {
     pub key_use: &'static str,
     pub kid: String,
     pub x: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub y: Option<String>,
 }
 
 /// Mints typed extension JWTs and publishes their verification metadata.
@@ -135,6 +135,13 @@ impl SandboxSessionJwtAuthority {
         gateway_id: &str,
         ttl: Option<Duration>,
     ) -> Result<Self, String> {
+        if verification_key_from_pem(public_key_pem)
+            .map_err(|_| "invalid session verification key")?
+            .algorithm()
+            != Algorithm::EdDSA
+        {
+            return Err("the Ed25519 session issuer requires an Ed25519 public key".into());
+        }
         let clock = Arc::new(SystemJwtClock);
         let issuer = SessionJwtIssuer::from_ed25519_pem(
             signing_key_pem,
@@ -421,6 +428,9 @@ impl ExtensionJwtIssuer {
         let encoding_key = EncodingKey::from_ed_pem(signing_key_pem)
             .map_err(|e| format!("failed to parse Ed25519 signing key PEM: {e}"))?;
         let jwks = GatewayJwks::from_public_key_pem(public_key_pem, kid.clone())?;
+        if jwks.keys[0].alg != "EdDSA" {
+            return Err("the Ed25519 extension issuer requires an Ed25519 public key".into());
+        }
         let identity = format!("openshell-gateway:{gateway_id}");
         Ok(Self {
             encoding_key,
@@ -540,31 +550,36 @@ impl ExtensionJwtIssuer {
 
 impl GatewayJwks {
     fn from_public_key_pem(public_key_pem: &[u8], kid: String) -> Result<Self, String> {
-        let item = <(SectionKind, Vec<u8>)>::pem_slice_iter(public_key_pem)
-            .next()
-            .transpose()
-            .map_err(|e| format!("failed to parse Ed25519 public key PEM for JWKS: {e}"))?;
-        let Some((SectionKind::PublicKey, der)) = item else {
-            return Err("Ed25519 public key PEM does not contain a PUBLIC KEY block".into());
+        let key = verification_key_from_pem(public_key_pem)
+            .map_err(|_| "invalid internal JWT public key".to_owned())?;
+        let raw_key = key.public_key_bytes();
+        let (kty, crv, alg, x, y) = match key.algorithm() {
+            Algorithm::EdDSA => (
+                "OKP",
+                "Ed25519",
+                "EdDSA",
+                URL_SAFE_NO_PAD.encode(raw_key),
+                None,
+            ),
+            Algorithm::ES384 => (
+                "EC",
+                "P-384",
+                "ES384",
+                URL_SAFE_NO_PAD.encode(&raw_key[1..49]),
+                Some(URL_SAFE_NO_PAD.encode(&raw_key[49..])),
+            ),
+            _ => return Err("unsupported internal JWT public key".into()),
         };
-        let (remainder, spki) = SubjectPublicKeyInfo::from_der(der.as_ref())
-            .map_err(|e| format!("failed to parse SubjectPublicKeyInfo for JWKS: {e}"))?;
-        if !remainder.is_empty() || spki.algorithm.algorithm != OID_SIG_ED25519 {
-            return Err("public key is not an RFC 8410 Ed25519 SubjectPublicKeyInfo key".into());
-        }
-        let raw_key = spki.subject_public_key.data.as_ref();
-        if raw_key.len() != 32 {
-            return Err("Ed25519 public key must be 32 bytes".to_string());
-        }
 
         Ok(Self {
             keys: vec![GatewayJwk {
-                kty: "OKP",
-                crv: "Ed25519",
-                alg: "EdDSA",
+                kty,
+                crv,
+                alg,
                 key_use: "sig",
                 kid,
-                x: URL_SAFE_NO_PAD.encode(raw_key),
+                x,
+                y,
             }],
         })
     }
@@ -851,6 +866,53 @@ mod tests {
     }
 
     #[test]
+    fn jwks_formats_p384_but_existing_issuers_stay_ed25519() {
+        let ec = openshell_crypto::pki::generate_keypair().unwrap();
+        let public = ec.public_key_pem();
+        let jwks = GatewayJwks::from_public_key_pem(public.as_bytes(), "new".into()).unwrap();
+        let key = &jwks.keys[0];
+        assert_eq!(
+            (key.kty, key.crv, key.alg, key.key_use),
+            ("EC", "P-384", "ES384", "sig")
+        );
+        assert_eq!(URL_SAFE_NO_PAD.decode(&key.x).unwrap().len(), 48);
+        assert_eq!(
+            URL_SAFE_NO_PAD
+                .decode(key.y.as_ref().unwrap())
+                .unwrap()
+                .len(),
+            48
+        );
+        let ed = generate_jwt_key().unwrap();
+        assert!(
+            ExtensionJwtIssuer::from_pem(
+                ed.signing_key_pem.as_bytes(),
+                public.as_bytes(),
+                "new".into(),
+                "test",
+                Duration::from_mins(5)
+            )
+            .is_err()
+        );
+        assert!(
+            SandboxSessionJwtAuthority::from_pem(
+                ed.signing_key_pem.as_bytes(),
+                public.as_bytes(),
+                "new".into(),
+                "test",
+                None
+            )
+            .is_err()
+        );
+        let small =
+            openshell_crypto::pki::generate_keypair_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        assert!(
+            GatewayJwks::from_public_key_pem(small.public_key_pem().as_bytes(), "small".into())
+                .is_err()
+        );
+    }
+
+    #[test]
     fn jwks_contains_public_ed25519_key_without_pem_material() {
         let mat = generate_jwt_key().expect("jwt key");
         let issuer = ExtensionJwtIssuer::from_pem(
@@ -870,6 +932,7 @@ mod tests {
         assert_eq!(key.alg, "EdDSA");
         assert_eq!(key.key_use, "sig");
         assert_eq!(URL_SAFE_NO_PAD.decode(&key.x).unwrap().len(), 32);
+        assert!(key.y.is_none());
 
         let json = serde_json::to_string(jwks).expect("JSON");
         assert!(!json.contains("BEGIN PUBLIC KEY"));
