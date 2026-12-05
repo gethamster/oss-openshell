@@ -132,3 +132,70 @@ pub fn server_builder_with_protocol_versions(
     try_server_builder_with_protocol_versions(versions)
         .expect("selected TLS provider must support the requested protocol versions")
 }
+
+/// Constrain a copy of the selected provider for links whose peers `OpenShell` controls.
+fn controlled_connection_provider() -> Result<Arc<CryptoProvider>, rustls::Error> {
+    let configured = configuration_provider();
+    let mut provider = (*configured).clone();
+    provider.kx_groups = [
+        rustls::NamedGroup::X25519MLKEM768,
+        rustls::NamedGroup::secp384r1,
+    ]
+    .into_iter()
+    .filter_map(|name| {
+        configured
+            .kx_groups
+            .iter()
+            .find(|group| group.name() == name)
+            .copied()
+    })
+    .collect();
+    if provider.kx_groups.is_empty() {
+        return Err(rustls::Error::General(
+            "selected provider has no key exchange for controlled OpenShell links".into(),
+        ));
+    }
+    Ok(Arc::new(provider))
+}
+
+/// Client builder for controlled peers, preferring hybrid ML-KEM with P-384 fallback.
+///
+/// # Errors
+/// Rejects a provider that has no supported controlled-link key exchange or TLS versions.
+/// The selected provider and the process default remain unchanged.
+pub fn try_controlled_client_builder()
+-> Result<rustls::ConfigBuilder<rustls::ClientConfig, rustls::WantsVerifier>, rustls::Error> {
+    try_controlled_client_builder_with_protocol_versions(rustls::DEFAULT_VERSIONS)
+}
+
+/// Controlled-peer client builder preserving the caller's TLS-version policy.
+///
+/// # Errors
+/// Rejects missing compatible key exchanges or protocol versions without choosing another provider.
+pub fn try_controlled_client_builder_with_protocol_versions(
+    versions: &[&'static rustls::SupportedProtocolVersion],
+) -> Result<rustls::ConfigBuilder<rustls::ClientConfig, rustls::WantsVerifier>, rustls::Error> {
+    rustls::ClientConfig::builder_with_provider(controlled_connection_provider()?)
+        .with_protocol_versions(versions)
+}
+
+/// Server builder for controlled peers, preferring hybrid ML-KEM with P-384 fallback.
+///
+/// # Errors
+/// Rejects a provider that has no supported controlled-link key exchange or TLS versions.
+/// The selected provider and the process default remain unchanged.
+pub fn try_controlled_server_builder()
+-> Result<rustls::ConfigBuilder<rustls::ServerConfig, rustls::WantsVerifier>, rustls::Error> {
+    try_controlled_server_builder_with_protocol_versions(rustls::DEFAULT_VERSIONS)
+}
+
+/// Controlled-peer server builder preserving the caller's TLS-version policy.
+///
+/// # Errors
+/// Rejects missing compatible key exchanges or protocol versions without choosing another provider.
+pub fn try_controlled_server_builder_with_protocol_versions(
+    versions: &[&'static rustls::SupportedProtocolVersion],
+) -> Result<rustls::ConfigBuilder<rustls::ServerConfig, rustls::WantsVerifier>, rustls::Error> {
+    rustls::ServerConfig::builder_with_provider(controlled_connection_provider()?)
+        .with_protocol_versions(versions)
+}

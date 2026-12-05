@@ -8,6 +8,7 @@ from typing import Annotated
 
 import dagger
 from dagger import DefaultPath, dag, function, object_type
+from . import gateway_image
 
 UBUNTU = 'ubuntu@sha256:076e7bf82319619f28dd0aa9c02ab34b055ad37100395b4f49a2ffba04fb5e11'
 NIX = 'nixos/nix@sha256:29fc5fe207f159ceb0143c25c19c774062fee02ce5eda118f3067547b3054894'
@@ -85,3 +86,25 @@ class OpenshellBuild:
         container = await self.container(source, platform, variables)
         shipped = [f'/target/{MACHINES[platform]}-unknown-linux-{libc}/release/{binary}' for binary, libc in SHIPPED]
         return container.with_exec(self.guarded('build', *shipped)).directory('/source/dist-native')
+
+    @function
+    async def build_gateway_image(self, platform: str, source_identity: str,
+                                  artifact_inputs: dagger.Directory,
+                                  source: Annotated[dagger.Directory, DefaultPath('/')]) -> dagger.Directory:
+        """Package the exact retained GNU gateway and drivers without recompilation."""
+        return await gateway_image.build(source, platform, source_identity, artifact_inputs)
+
+    @function
+    async def test_gateway_image(self, platform: str, source_identity: str,
+                                 artifact_inputs: dagger.Directory,
+                                 source: Annotated[dagger.Directory, DefaultPath('/')]) -> str:
+        output = await gateway_image.build(source, platform, source_identity, artifact_inputs)
+        return await output.file('gateway-image-receipt.json').contents()
+
+    @function
+    async def publish_image(self, platform: str, artifacts: dagger.Directory, execution: str,
+                            registry_token: dagger.Secret, secret_versions: str,
+                            variables: str) -> str:
+        """Publish only the retained OCI archive checked by its managed build."""
+        return await gateway_image.publish(platform, artifacts, execution, registry_token,
+                                           secret_versions, variables)

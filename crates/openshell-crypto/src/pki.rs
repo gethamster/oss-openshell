@@ -97,9 +97,9 @@ impl KeyPair {
     }
 }
 
-/// Generate the existing default P-256 certificate key.
+/// Generate a P-384 certificate key through the selected backend.
 pub fn generate_keypair() -> Result<KeyPair, rcgen::Error> {
-    generate_keypair_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+    generate_keypair_for(&rcgen::PKCS_ECDSA_P384_SHA384)
 }
 /// Generate a key through the selected backend.
 pub fn generate_keypair_for(

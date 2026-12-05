@@ -8,7 +8,7 @@ use crate::edge_tunnel;
 use crate::error::{Result, SdkError};
 use rustls::{
     client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
-    pki_types::{CertificateDer, ServerName, UnixTime},
+    pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime, pem::PemObject},
 };
 use std::collections::HashMap;
 use std::future::Future;
@@ -79,7 +79,8 @@ async fn edge_tunnel_addr(server: &str, token: &str) -> Result<SocketAddr> {
 /// | `http://` | (any)  | (any) | plaintext, ignore tls |
 /// | `https://` | `Some(EdgeJwt)` | (any) | tunnel proxy + plaintext to local proxy |
 /// | `https://` | (any) | `true` | `InsecureTlsConnector`, no verification |
-/// | `https://` | `Some(Oidc)` or `None` | `false` | tonic TLS, optionally pin `ca_cert` and present `client_identity` |
+/// | `https://` | enrolled CA and client identity | `false` | controlled mTLS through a preconfigured connector |
+/// | `https://` | `Some(Oidc)` or `None` | `false` | tonic TLS with configured or system roots |
 pub async fn build_channel(config: &ClientConfig) -> Result<Channel> {
     let gateway = &config.gateway;
 
@@ -121,6 +122,18 @@ pub async fn build_channel(config: &ClientConfig) -> Result<Channel> {
             .map_err(|e| SdkError::connect(format!("{e}")));
     }
 
+    // An enrolled mTLS identity and CA identify an OpenShell-controlled link.
+    if let (Some(ca), Some(identity)) = (&config.ca_cert, &config.client_identity) {
+        let tls_config = enrolled_mtls_config(ca, identity)?;
+        let connector = InsecureTlsConnector {
+            tls_connector: tokio_rustls::TlsConnector::from(std::sync::Arc::new(tls_config)),
+        };
+        return standard_endpoint(gateway.replacen("https://", "http://", 1))?
+            .connect_with_connector(connector)
+            .await
+            .map_err(|error| SdkError::connect(format!("{error}")));
+    }
+
     // Branch 4 — anonymous TLS or OIDC bearer over HTTPS: pin `ca_cert` when
     // supplied, otherwise fall back to system roots. The OIDC bearer header
     // is added by the gRPC interceptor at request time, not here —
@@ -142,6 +155,40 @@ pub async fn build_channel(config: &ClientConfig) -> Result<Channel> {
         .connect()
         .await
         .map_err(|e| SdkError::connect(format!("{e}")))
+}
+
+fn enrolled_mtls_config(
+    ca: &[u8],
+    identity: &crate::config::ClientIdentity,
+) -> Result<rustls::ClientConfig> {
+    let mut roots = rustls::RootCertStore::empty();
+    let mut ca_reader = ca;
+    for certificate in CertificateDer::pem_reader_iter(&mut ca_reader) {
+        roots
+            .add(
+                certificate
+                    .map_err(|error| SdkError::tls(format!("invalid enrolled CA: {error}")))?,
+            )
+            .map_err(|error| SdkError::tls(format!("invalid enrolled CA: {error}")))?;
+    }
+    if roots.is_empty() {
+        return Err(SdkError::tls("missing enrolled CA certificate"));
+    }
+    let chain = CertificateDer::pem_reader_iter(&mut identity.certificate.as_slice())
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|error| SdkError::tls(format!("invalid enrolled certificate: {error}")))?;
+    let key = PrivateKeyDer::pem_reader_iter(&mut identity.private_key.as_slice())
+        .next()
+        .transpose()
+        .map_err(|error| SdkError::tls(format!("invalid enrolled private key: {error}")))?
+        .ok_or_else(|| SdkError::tls("missing enrolled private key"))?;
+    let mut config = openshell_crypto::tls::try_controlled_client_builder()
+        .map_err(|error| SdkError::tls(format!("configure enrolled TLS: {error}")))?
+        .with_root_certificates(roots)
+        .with_client_auth_cert(chain, key)
+        .map_err(|error| SdkError::tls(format!("invalid enrolled identity: {error}")))?;
+    config.alpn_protocols = vec![b"h2".to_vec()];
+    Ok(config)
 }
 
 /// rustls verifier that accepts any server certificate.
@@ -206,8 +253,8 @@ pub fn build_insecure_rustls_config() -> Result<rustls::ClientConfig> {
 /// `tower::Service` connector that performs TLS using the supplied rustls
 /// connector, bypassing tonic's built-in TLS layering.
 ///
-/// Used to plumb [`InsecureServerCertVerifier`]-backed configs into a tonic
-/// `Endpoint` via `connect_with_connector`.
+/// The supplied configuration controls certificate verification. Both enrolled
+/// mTLS and explicit insecure connections use this connector with tonic.
 #[derive(Clone)]
 pub struct InsecureTlsConnector {
     /// Inner rustls connector configured by the caller.
@@ -235,9 +282,43 @@ impl tower::Service<hyper::Uri> for InsecureTlsConnector {
             let port = uri.port_u16().unwrap_or(443);
             let addr = format!("{host}:{port}");
             let tcp = openshell_core::net::connect_tcp_nodelay_best_effort(addr).await?;
-            let server_name = ServerName::try_from(host)?;
+            let server_name = ServerName::try_from(
+                host.strip_prefix('[')
+                    .and_then(|host| host.strip_suffix(']'))
+                    .unwrap_or(&host)
+                    .to_owned(),
+            )?;
             let tls_stream = tls_connector.connect(server_name, tcp).await?;
             Ok(hyper_util::rt::TokioIo::new(tls_stream))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enrolled_mtls_uses_controlled_key_exchange_and_http2() {
+        let certificate =
+            openshell_crypto::pki::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let identity = crate::config::ClientIdentity::new(
+            certificate.cert.pem().into_bytes(),
+            certificate.key_pair.serialize_pem().unwrap().into_bytes(),
+        );
+        let config = enrolled_mtls_config(certificate.cert.pem().as_bytes(), &identity).unwrap();
+        assert_eq!(config.alpn_protocols, vec![b"h2".to_vec()]);
+        assert_eq!(
+            config
+                .crypto_provider()
+                .kx_groups
+                .iter()
+                .map(|group| group.name())
+                .collect::<Vec<_>>(),
+            vec![
+                rustls::NamedGroup::X25519MLKEM768,
+                rustls::NamedGroup::secp384r1
+            ]
+        );
     }
 }

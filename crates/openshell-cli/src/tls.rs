@@ -235,7 +235,7 @@ pub fn build_rustls_config(materials: &TlsMaterials) -> Result<rustls::ClientCon
         .into_diagnostic()?;
     let key = load_private_key(&materials.key)?;
 
-    openshell_crypto::tls::try_client_builder()
+    openshell_crypto::tls::try_controlled_client_builder()
         .into_diagnostic()
         .wrap_err("configure gateway TLS client")?
         .with_root_certificates(roots)

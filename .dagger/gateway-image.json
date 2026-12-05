@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "module": ".",
+  "build": "build-gateway-image",
+  "checks": {"runtime": "test-gateway-image"},
+  "source_argument": "source-identity",
+  "artifact_inputs_argument": "artifact-inputs",
+  "source_paths": [".dagger", "dagger.json", "deploy/docker/Dockerfile.gateway", "LICENSE", "LICENSE-UPSTREAM"],
+  "publication": {
+    "function": "publish-image",
+    "variables_argument": "variables",
+    "secret_arguments": {"REGISTRY_TOKEN": "registry-token"},
+    "secret_versions_argument": "secret-versions"
+  }
+}

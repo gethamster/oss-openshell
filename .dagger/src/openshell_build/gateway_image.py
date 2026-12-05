@@ -1,0 +1,86 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Wheel Go Fast, Inc. (Hamster)
+# SPDX-License-Identifier: Apache-2.0
+"""Assemble and publish the retained gateway; never invoke a Rust build."""
+import json
+import re
+import dagger
+from dagger import dag
+
+TOOLS = 'ubuntu@sha256:076e7bf82319619f28dd0aa9c02ab34b055ad37100395b4f49a2ffba04fb5e11'
+ARCHIVE = 'openshell-gateway.oci.tar'
+RECEIPT = 'gateway-image-receipt.json'
+PREFIX = 'dev.tryhamster.openshell.'
+
+
+async def build(source, platform, source_identity, artifact_inputs):
+    if platform != 'linux/amd64':
+        raise ValueError('The retained gateway image requires Linux AMD64')
+    tools = (dag.container(platform=dagger.Platform(platform)).from_(TOOLS)
+             .with_exec(['sh', '-ec', 'apt-get update && apt-get install -y --no-install-recommends python3 binutils && rm -rf /var/lib/apt/lists/*']))
+    prepared = (tools.with_directory('/inputs', artifact_inputs)
+                .with_directory('/source', source, exclude=['.git', 'target', 'dist-native'])
+                .with_exec(['python3', '/source/.dagger/gateway_image.py', '/inputs', '/source',
+                            '/output', source_identity]))
+    receipt = json.loads(await prepared.file('/output/gateway-image-inputs.json').contents())
+    image = prepared.directory('/output/context').docker_build(
+        dockerfile='deploy/docker/Dockerfile.gateway', platform=dagger.Platform(platform),
+        build_args=[dagger.BuildArg(name='TARGETARCH', value='amd64')])
+    image = (image.with_label('org.opencontainers.image.revision', receipt['wrapper_source'])
+             .with_label('org.opencontainers.image.version', receipt['version'])
+             .with_label('org.opencontainers.image.base.name', receipt['base_image'].split('@')[0])
+             .with_label('org.opencontainers.image.base.digest', receipt['base_image'].split('@')[1])
+             .with_label(PREFIX + 'wrapper-source', receipt['wrapper_source'])
+             .with_label(PREFIX + 'binary-source', receipt['binary_source'])
+             .with_label(PREFIX + 'native-build', receipt['native_build_id']))
+    for row in receipt['binaries']:
+        image = image.with_label(PREFIX + row['name'] + '.archive-sha256', row['archive_sha256'])
+    if (await image.user() != '1000:1000'
+            or await image.entrypoint() != ['/usr/local/bin/openshell-gateway']
+            or await image.default_args() != ['--bind-address', '0.0.0.0', '--port', '8080']):
+        raise ValueError('Gateway image changed its nonroot user or entrypoint contract')
+    for row in receipt['binaries']:
+        directory = '/usr/local/bin/' if row['name'] == 'openshell-gateway' else '/usr/libexec/openshell/'
+        binary = directory + row['name']
+        row['resolved_libraries'] = await image.with_exec([row['interpreter'], '--list', binary]).stdout()
+        reported = (await image.with_exec([binary, '--version']).stdout()).strip()
+        if reported != row['name'] + ' ' + receipt['version']:
+            raise ValueError('Retained binary version differs inside runtime image')
+        row['reported_version'] = reported
+    archive = image.as_tarball()
+    receipt['archive'] = ARCHIVE
+    receipt['archive_size'] = await archive.size()
+    receipt['archive_sha256'] = (await tools.with_file('/image.tar', archive)
+                                 .with_exec(['sha256sum', '/image.tar']).stdout()).split()[0]
+    return (dag.directory().with_file(ARCHIVE, archive)
+            .with_new_file(RECEIPT, json.dumps(receipt, sort_keys=True) + '\n'))
+
+
+async def publish(platform, artifacts, execution, registry_token, secret_versions, variables):
+    values, identity, versions = json.loads(variables), json.loads(execution), json.loads(secret_versions)
+    destination = values.get('REGISTRY_IMAGE', '')
+    commit, build_id = identity['source']['commit_sha'], identity.get('build_id', '')
+    if (platform != 'linux/amd64' or set(values) != {'REGISTRY_IMAGE'} or set(versions) != {'REGISTRY_TOKEN'}
+            or not re.fullmatch(r'[a-z0-9-]+-docker\.pkg\.dev/[a-z][a-z0-9-]+/[a-z0-9._-]+/openshell-gateway', destination)
+            or not re.fullmatch('[a-f0-9]{40}', commit) or not re.fullmatch('[a-f0-9]{64}', build_id)
+            or not any(row['name'] == ARCHIVE for row in identity['artifacts'])):
+        raise ValueError('Invalid retained gateway image publication binding')
+    receipt = json.loads(await artifacts.file(RECEIPT).contents())
+    rows = [row for row in identity['artifacts'] if row['name'] == ARCHIVE]
+    if (receipt['wrapper_source'] != commit or len(rows) != 1
+            or rows[0]['sha256'] != receipt['archive_sha256']
+            or rows[0]['size'] != receipt['archive_size']):
+        raise ValueError('Retained OCI archive differs from gateway image receipt')
+    image = dag.container(platform=dagger.Platform(platform)).import_(artifacts.file(ARCHIVE))
+    labels = {await label.name(): await label.value() for label in await image.labels()}
+    if (labels.get('org.opencontainers.image.revision') != commit
+            or labels.get(PREFIX + 'wrapper-source') != commit
+            or labels.get(PREFIX + 'binary-source') != receipt['binary_source']
+            or labels.get(PREFIX + 'native-build') != receipt['native_build_id']):
+        raise ValueError('Retained image labels differ from wrapper and binary provenance')
+    reference = await image.with_registry_auth(destination.split('/', 1)[0], 'oauth2accesstoken', registry_token).publish(
+        destination + ':' + commit + '-amd64-' + build_id)
+    if not re.fullmatch(re.escape(destination) + r'(?::[a-f0-9-]+)?@sha256:[a-f0-9]{64}', reference):
+        raise ValueError('Registry did not return an immutable gateway image digest')
+    return json.dumps({'image': destination + '@' + reference.rsplit('@', 1)[1],
+                       'wrapper_source': commit, 'binary_source': receipt['binary_source'],
+                       'native_build_id': receipt['native_build_id']}, sort_keys=True)

@@ -432,9 +432,13 @@ fn build_server_config(
         .build()
         .map_err(|e| Error::tls(format!("failed to build client verifier: {e}")))?;
 
-        let builder = openshell_crypto::tls::try_server_builder()
-            .map_err(|e| Error::tls(format!("configure gateway TLS server: {e}")))?
-            .with_client_cert_verifier(verifier);
+        let builder = if require_client_auth && resolver.is_none() {
+            openshell_crypto::tls::try_controlled_server_builder()
+        } else {
+            openshell_crypto::tls::try_server_builder()
+        }
+        .map_err(|e| Error::tls(format!("configure gateway TLS server: {e}")))?
+        .with_client_cert_verifier(verifier);
         if let Some(resolver) = resolver {
             builder.with_cert_resolver(resolver)
         } else {
@@ -553,20 +557,51 @@ mod tests {
     fn test_build_server_config() {
         let dir = tempfile::tempdir().expect("failed to create tempdir");
         let _ = generate_test_certs_with_ca(dir.path());
-
-        let config = build_server_config(
-            &dir.path().join("server-cert.pem"),
-            &dir.path().join("server-key.pem"),
-            Some(&dir.path().join("ca.pem")),
-            false,
-            None,
-            None,
-            &[],
-        )
-        .expect("failed to build server config");
-
-        assert!(config.alpn_protocols.contains(&b"h2".to_vec()));
-        assert!(config.alpn_protocols.contains(&b"http/1.1".to_vec()));
+        let cert = dir.path().join("server-cert.pem");
+        let key = dir.path().join("server-key.pem");
+        let ca = dir.path().join("ca.pem");
+        let generic_groups: Vec<_> = openshell_crypto::tls::configuration_provider()
+            .kx_groups
+            .iter()
+            .map(|group| group.name())
+            .collect();
+        for (required, external) in [(false, false), (true, false), (true, true)] {
+            let names = if external {
+                vec!["external.example".into()]
+            } else {
+                vec![]
+            };
+            let config = build_server_config(
+                &cert,
+                &key,
+                Some(&ca),
+                required,
+                external.then_some(cert.as_path()),
+                external.then_some(key.as_path()),
+                &names,
+            )
+            .expect("failed to build server config");
+            assert!(config.alpn_protocols.contains(&b"h2".to_vec()));
+            assert!(config.alpn_protocols.contains(&b"http/1.1".to_vec()));
+            let groups: Vec<_> = config
+                .crypto_provider()
+                .kx_groups
+                .iter()
+                .map(|group| group.name())
+                .collect();
+            let expected = if required && !external {
+                [
+                    rustls::NamedGroup::X25519MLKEM768,
+                    rustls::NamedGroup::secp384r1,
+                ]
+                .into_iter()
+                .filter(|group| generic_groups.contains(group))
+                .collect()
+            } else {
+                generic_groups.clone()
+            };
+            assert_eq!(groups, expected, "required={required}, external={external}");
+        }
     }
 
     #[test]
