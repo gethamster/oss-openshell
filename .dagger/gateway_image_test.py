@@ -24,7 +24,7 @@ def receipt():
                                         'repository_id': recipe.NATIVE_REPOSITORY,
                                         'variables': {'OPENSHELL_VERSION': '0.1.11-system.6'}}},
             'result': {'outcome': {'status': 'succeeded', 'artifacts': [
-                {'name': name + '-x86_64-unknown-linux-gnu.tar.gz', 'sha256': 'c' * 64, 'size': 123}
+                {'name': recipe.archive_name(name), 'sha256': 'c' * 64, 'size': 123}
                 for name in recipe.BINARIES]}}}
 
 
@@ -66,6 +66,8 @@ class InputTests(unittest.TestCase):
             (source / 'deploy/docker').mkdir(parents=True)
             (source / 'deploy/docker/Dockerfile.gateway').write_text(
                 'ARG GATEWAY_BASE_IMAGE=gcr.io/distroless/cc-debian13:nonroot@sha256:' + '0' * 64 + '\n')
+            (source / 'deploy/docker/Dockerfile.supervisor').write_text('ARG SUPERVISOR_BASE_IMAGE=gcr.io/distroless/base-nossl-debian13@sha256:' + '1'*64 + '\nARG SUPERVISOR_RUNTIME_LIBRARIES_IMAGE=gcr.io/distroless/cc-debian13@sha256:' + '2'*64 + '\n')
+            (source / 'deploy/docker/Dockerfile.sandbox').write_text('FROM scratch AS sandbox\n')
             for name in ('LICENSE', 'LICENSE-UPSTREAM'):
                 (source / name).write_bytes(b'license')
             for release, commit in (('0.1.11-system.6', 'd' * 40), ('0.1.11-system.7', 'e' * 40)):

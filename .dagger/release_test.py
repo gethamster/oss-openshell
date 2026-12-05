@@ -38,6 +38,19 @@ class VersionTests(unittest.TestCase):
                 os.chdir(before)
 
 
+class RuntimeArtifactTests(unittest.TestCase):
+    def test_linux_releases_include_both_sides_of_session_verification(self):
+        for arch in ('x86_64', 'aarch64'):
+            musl, gnu = arch + '-unknown-linux-musl', arch + '-unknown-linux-gnu'
+            binaries = {binary: target for _, binary, target in recipe.binary_plan(musl, gnu)}
+            self.assertEqual(binaries['openshell-sandbox'], musl)
+            self.assertEqual(binaries['openshell-supervisor'], gnu)
+            self.assertEqual(binaries['openshell-gateway'], gnu)
+        darwin = 'aarch64-apple-darwin'
+        self.assertFalse({'openshell-sandbox', 'openshell-supervisor'} &
+                         {binary for _, binary, _ in recipe.binary_plan(darwin, darwin)})
+
+
 class DiagnosticTests(unittest.TestCase):
     def test_failed_check_keeps_the_compiler_output(self):
         result = subprocess.CompletedProcess(['cargo', 'test'], 101, stdout='specific compiler failure\n')

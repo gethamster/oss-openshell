@@ -29,38 +29,49 @@ async def build(source, platform, source_identity, artifact_inputs):
                 .with_exec(['python3', '/source/.dagger/gateway_image.py', '/inputs', '/source',
                             '/output', source_identity]))
     receipt = json.loads(await prepared.file('/output/gateway-image-inputs.json').contents())
-    image = prepared.directory('/output/context').docker_build(
-        dockerfile='deploy/docker/Dockerfile.gateway', platform=dagger.Platform(platform),
-        build_args=[dagger.BuildArg(name='TARGETARCH', value='amd64')])
-    image = (image.with_label('org.opencontainers.image.revision', receipt['wrapper_source'])
-             .with_label('org.opencontainers.image.version', receipt['version'])
-             .with_label('org.opencontainers.image.base.name', receipt['base_image'].split('@')[0])
-             .with_label('org.opencontainers.image.base.digest', receipt['base_image'].split('@')[1])
-             .with_label(PREFIX + 'wrapper-source', receipt['wrapper_source'])
-             .with_label(PREFIX + 'binary-source', receipt['binary_source'])
-             .with_label(PREFIX + 'native-build', receipt['native_build_id'])
-             .with_label(PREFIX + 'native-receipt-sha256', receipt['native_receipt_sha256']))
-    for row in receipt['binaries']:
-        image = image.with_label(PREFIX + row['name'] + '.archive-sha256', row['archive_sha256'])
-    if (await image.user() != '1000:1000'
-            or await image.entrypoint() != ['/usr/local/bin/openshell-gateway']
-            or await image.default_args() != ['--bind-address', '0.0.0.0', '--port', '8080']):
-        raise ValueError('Gateway image changed its nonroot user or entrypoint contract')
-    for row in receipt['binaries']:
-        directory = '/usr/local/bin/' if row['name'] == 'openshell-gateway' else '/usr/libexec/openshell/'
-        binary = directory + row['name']
-        row['resolved_libraries'] = await image.with_exec([row['interpreter'], '--list', binary]).stdout()
-        reported = (await image.with_exec([binary, '--version']).stdout()).strip()
-        if reported != row['name'] + ' ' + receipt['version']:
-            raise ValueError('Retained binary version differs inside runtime image')
-        row['reported_version'] = reported
-    archive = image.as_tarball()
-    receipt['archive'] = ARCHIVE
-    receipt['archive_size'] = await archive.size()
-    receipt['archive_sha256'] = (await tools.with_file('/image.tar', archive)
-                                 .with_exec(['sha256sum', '/image.tar']).stdout()).split()[0]
-    return (dag.directory().with_file(ARCHIVE, archive)
-            .with_new_file(RECEIPT, json.dumps(receipt, sort_keys=True) + '\n'))
+    output = dag.directory()
+    images = []
+    specs = [
+        ('gateway', '1000:1000', ['/usr/local/bin/openshell-gateway'], ['--bind-address', '0.0.0.0', '--port', '8080'],
+         ['openshell-gateway', 'openshell-driver-docker', 'openshell-driver-podman'], receipt['base_image']),
+        ('supervisor', '65534:65534', ['/openshell-supervisor'], [], ['openshell-supervisor'], receipt['supervisor_base_image']),
+        ('sandbox', '65532:65532', ['/openshell-sandbox'], [], ['openshell-sandbox'], None),
+    ]
+    for kind, user, entrypoint, args, binaries, base in specs:
+        image = prepared.directory('/output/context').docker_build(
+            dockerfile='deploy/docker/Dockerfile.' + kind, platform=dagger.Platform(platform),
+            build_args=[dagger.BuildArg(name='TARGETARCH', value='amd64')])
+        image = (image.with_label('org.opencontainers.image.revision', receipt['wrapper_source'])
+                 .with_label('org.opencontainers.image.version', receipt['version'])
+                 .with_label(PREFIX + 'wrapper-source', receipt['wrapper_source'])
+                 .with_label(PREFIX + 'binary-source', receipt['binary_source'])
+                 .with_label(PREFIX + 'native-build', receipt['native_build_id'])
+                 .with_label(PREFIX + 'native-receipt-sha256', receipt['native_receipt_sha256']))
+        if base:
+            image = (image.with_label('org.opencontainers.image.base.name', base.split('@')[0])
+                     .with_label('org.opencontainers.image.base.digest', base.split('@')[1]))
+        if await image.user() != user or await image.entrypoint() != entrypoint or await image.default_args() != args:
+            raise ValueError('Runtime image changed its nonroot identity or entrypoint: ' + kind)
+        for row in receipt['binaries']:
+            if row['name'] not in binaries:
+                continue
+            image = image.with_label(PREFIX + row['name'] + '.archive-sha256', row['archive_sha256'])
+            directory = ('/usr/local/bin/' if row['name'] == 'openshell-gateway' else '/usr/libexec/openshell/') if kind == 'gateway' else '/'
+            binary = directory + row['name']
+            if row['interpreter']:
+                row['resolved_libraries'] = await image.with_exec([row['interpreter'], '--list', binary]).stdout()
+            reported = (await image.with_exec([binary, '--version']).stdout()).strip()
+            if reported != row['name'] + ' ' + receipt['version']:
+                raise ValueError('Retained binary version differs inside runtime image')
+            row['reported_version'] = reported
+        archive = image.as_tarball()
+        name = 'openshell-' + kind + '.oci.tar'
+        size = await archive.size()
+        checksum = (await tools.with_file('/image.tar', archive).with_exec(['sha256sum', '/image.tar']).stdout()).split()[0]
+        images.append({'component': 'openshell-' + kind, 'archive': name, 'archive_size': size, 'archive_sha256': checksum})
+        output = output.with_file(name, archive)
+    receipt.update({key: value for key, value in images[0].items() if key != 'component'}, images=images)
+    return output.with_new_file(RECEIPT, json.dumps(receipt, sort_keys=True) + '\n')
 
 
 async def publish(platform, artifacts, execution, registry_token, secret_versions, variables):
@@ -73,22 +84,29 @@ async def publish(platform, artifacts, execution, registry_token, secret_version
             or not any(row['name'] == ARCHIVE for row in identity['artifacts'])):
         raise ValueError('Invalid retained gateway image publication binding')
     receipt = json.loads(await artifacts.file(RECEIPT).contents())
-    rows = [row for row in identity['artifacts'] if row['name'] == ARCHIVE]
-    if (receipt['wrapper_source'] != commit or len(rows) != 1
-            or rows[0]['sha256'] != receipt['archive_sha256']
-            or rows[0]['size'] != receipt['archive_size']):
-        raise ValueError('Retained OCI archive differs from gateway image receipt')
-    image = dag.container(platform=dagger.Platform(platform)).import_(artifacts.file(ARCHIVE))
-    labels = {await label.name(): await label.value() for label in await image.labels()}
-    if (labels.get('org.opencontainers.image.revision') != commit
-            or labels.get(PREFIX + 'wrapper-source') != commit
-            or labels.get(PREFIX + 'binary-source') != receipt['binary_source']
-            or labels.get(PREFIX + 'native-build') != receipt['native_build_id']
-            or labels.get(PREFIX + 'native-receipt-sha256') != receipt['native_receipt_sha256']):
-        raise ValueError('Retained image labels differ from wrapper and binary provenance')
-    tag = commit + '-amd64-' + build_id
-    reference = await image.with_registry_auth(destination.split('/', 1)[0], 'oauth2accesstoken', registry_token).publish(
-        destination + ':' + tag)
-    return json.dumps({'image': immutable_reference(destination, tag, reference),
+    if receipt['wrapper_source'] != commit:
+        raise ValueError('Retained runtime wrapper source differs')
+    entries = receipt.get('images', [])
+    if {item['component'] for item in entries} != {'openshell-gateway', 'openshell-supervisor', 'openshell-sandbox'} or len(entries) != 3:
+        raise ValueError('All three runtime images are required')
+    references = {}
+    for item in entries:
+        rows = [row for row in identity['artifacts'] if row['name'] == item['archive']]
+        if (item['archive'] != item['component'] + '.oci.tar' or len(rows) != 1
+                or rows[0]['sha256'] != item['archive_sha256'] or rows[0]['size'] != item['archive_size']):
+            raise ValueError('Retained OCI archive differs from runtime image receipt')
+        image = dag.container(platform=dagger.Platform(platform)).import_(artifacts.file(item['archive']))
+        labels = {await label.name(): await label.value() for label in await image.labels()}
+        if (labels.get('org.opencontainers.image.revision') != commit
+                or labels.get(PREFIX + 'wrapper-source') != commit
+                or labels.get(PREFIX + 'binary-source') != receipt['binary_source']
+                or labels.get(PREFIX + 'native-build') != receipt['native_build_id']
+                or labels.get(PREFIX + 'native-receipt-sha256') != receipt['native_receipt_sha256']):
+            raise ValueError('Retained image labels differ from wrapper and binary provenance')
+        target = destination.rsplit('/', 1)[0] + '/' + item['component']
+        tag = commit + '-amd64-' + build_id
+        reference = await image.with_registry_auth(target.split('/', 1)[0], 'oauth2accesstoken', registry_token).publish(target + ':' + tag)
+        references[item['component']] = immutable_reference(target, tag, reference)
+    return json.dumps({'image': references['openshell-gateway'], 'images': references,
                        'wrapper_source': commit, 'binary_source': receipt['binary_source'],
                        'native_build_id': receipt['native_build_id']}, sort_keys=True)
