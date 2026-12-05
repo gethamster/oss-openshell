@@ -162,7 +162,7 @@ fn gateway_discovery_response(
     Json(serde_json::json!({
         "issuer": issuer.issuer(),
         "jwks_uri": format!("{base_url}/.well-known/jwks.json"),
-        "id_token_signing_alg_values_supported": ["EdDSA"],
+        "id_token_signing_alg_values_supported": issuer.jwks().keys.iter().map(|key| key.alg).collect::<Vec<_>>(),
         "response_types_supported": ["id_token"],
         "subject_types_supported": ["public"],
         "scopes_supported": ["openid"],
@@ -897,6 +897,29 @@ mod tests {
         assert_eq!(
             document["id_token_signing_alg_values_supported"][0],
             "EdDSA"
+        );
+    }
+
+    #[tokio::test]
+    async fn discovery_advertises_the_configured_p384_signing_algorithm() {
+        let material = openshell_bootstrap::jwt::generate_p384_jwt_key().expect("P-384 key");
+        let issuer = crate::auth::sandbox_jwt::ExtensionJwtIssuer::from_pem(
+            material.signing_key_pem.as_bytes(),
+            material.public_key_pem.as_bytes(),
+            material.kid,
+            "gateway-a",
+            Duration::from_mins(15),
+        )
+        .expect("issuer");
+        let response =
+            gateway_discovery_response(Some(&issuer), &Some("https://gateway.example".into()));
+        let body = to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .expect("body");
+        let document: serde_json::Value = serde_json::from_slice(&body).expect("document");
+        assert_eq!(
+            document["id_token_signing_alg_values_supported"],
+            serde_json::json!(["ES384"])
         );
     }
 
