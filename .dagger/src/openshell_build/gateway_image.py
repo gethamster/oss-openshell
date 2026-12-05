@@ -31,7 +31,8 @@ async def build(source, platform, source_identity, artifact_inputs):
              .with_label('org.opencontainers.image.base.digest', receipt['base_image'].split('@')[1])
              .with_label(PREFIX + 'wrapper-source', receipt['wrapper_source'])
              .with_label(PREFIX + 'binary-source', receipt['binary_source'])
-             .with_label(PREFIX + 'native-build', receipt['native_build_id']))
+             .with_label(PREFIX + 'native-build', receipt['native_build_id'])
+             .with_label(PREFIX + 'native-receipt-sha256', receipt['native_receipt_sha256']))
     for row in receipt['binaries']:
         image = image.with_label(PREFIX + row['name'] + '.archive-sha256', row['archive_sha256'])
     if (await image.user() != '1000:1000'
@@ -75,7 +76,8 @@ async def publish(platform, artifacts, execution, registry_token, secret_version
     if (labels.get('org.opencontainers.image.revision') != commit
             or labels.get(PREFIX + 'wrapper-source') != commit
             or labels.get(PREFIX + 'binary-source') != receipt['binary_source']
-            or labels.get(PREFIX + 'native-build') != receipt['native_build_id']):
+            or labels.get(PREFIX + 'native-build') != receipt['native_build_id']
+            or labels.get(PREFIX + 'native-receipt-sha256') != receipt['native_receipt_sha256']):
         raise ValueError('Retained image labels differ from wrapper and binary provenance')
     reference = await image.with_registry_auth(destination.split('/', 1)[0], 'oauth2accesstoken', registry_token).publish(
         destination + ':' + commit + '-amd64-' + build_id)
