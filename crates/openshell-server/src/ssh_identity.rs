@@ -248,6 +248,12 @@ mod tests {
         );
         let key = PrivateKey::from_openssh(private.expose_secret()).unwrap();
         assert_eq!(
+            key.algorithm(),
+            Algorithm::Ecdsa {
+                curve: russh::keys::ssh_key::EcdsaCurve::NistP384
+            }
+        );
+        assert_eq!(
             sb.host_key_fingerprint,
             key.public_key().fingerprint(HashAlg::Sha256).to_string()
         );
@@ -691,8 +697,13 @@ impl SshIdentityStore {
                 "sandbox SSH host key is missing; refusing to replace its identity",
             ));
         }
-        let key = PrivateKey::random(&mut rand_ssh::rng(), Algorithm::Ed25519)
-            .map_err(|_| Status::internal("generate sandbox SSH host key failed"))?;
+        let key = PrivateKey::random(
+            &mut rand_ssh::rng(),
+            Algorithm::Ecdsa {
+                curve: russh::keys::ssh_key::EcdsaCurve::NistP384,
+            },
+        )
+        .map_err(|_| Status::internal("generate sandbox SSH host key failed"))?;
         let private_key = key
             .to_openssh(russh::keys::ssh_key::LineEnding::default())
             .map_err(|_| Status::internal("encode sandbox SSH host key failed"))?;
