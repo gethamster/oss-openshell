@@ -29,6 +29,14 @@ def receipt():
 
 
 class InputTests(unittest.TestCase):
+    def test_digest_supports_build_images_without_file_digest(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / 'archive'
+            for data in (b'', b'archive', b'x' * (3 * 1024 * 1024 + 17)):
+                path.write_bytes(data)
+                with patch.object(recipe.hashlib, 'file_digest', None, create=True):
+                    self.assertEqual(recipe.digest(path), recipe.hashlib.sha256(data).hexdigest())
+
     def test_receipt_rejects_other_repository_project_platform_or_invalid_binding(self):
         recipe.validate_receipt(receipt())
         for mutate in (
