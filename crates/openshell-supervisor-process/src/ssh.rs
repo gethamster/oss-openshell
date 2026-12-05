@@ -93,9 +93,16 @@ pub fn parse_host_key(key: Option<&openshell_core::jwt::SecretSshHostKey>) -> Re
     })?;
     let key = PrivateKey::from_openssh(key.expose_secret())
         .map_err(|_| miette::miette!("invalid sandbox SSH host key"))?;
-    if key.algorithm() != Algorithm::Ed25519 || key.is_encrypted() {
+    if !matches!(
+        key.algorithm(),
+        Algorithm::Ed25519
+            | Algorithm::Ecdsa {
+                curve: russh::keys::ssh_key::EcdsaCurve::NistP384
+            }
+    ) || key.is_encrypted()
+    {
         return Err(miette::miette!(
-            "sandbox SSH host key must be an unencrypted Ed25519 key"
+            "sandbox SSH host key must be an unencrypted Ed25519 or P384 key"
         ));
     }
     Ok(key)
@@ -1673,20 +1680,63 @@ mod tests {
         let secret = openshell_core::jwt::SecretSshHostKey::new("secret-invalid-key".to_string());
         let error = parse_host_key(Some(&secret)).unwrap_err().to_string();
         assert!(!error.contains(secret.expose_secret()));
-        let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
-        let secret = openshell_core::jwt::SecretSshHostKey::new(
-            key.to_openssh(russh::keys::ssh_key::LineEnding::default())
-                .unwrap()
-                .to_string(),
-        );
-        let decoded = parse_host_key(Some(&secret)).unwrap();
-        assert_eq!(key.public_key(), decoded.public_key());
+        for algorithm in [
+            Algorithm::Ed25519,
+            Algorithm::Ecdsa {
+                curve: russh::keys::ssh_key::EcdsaCurve::NistP384,
+            },
+            Algorithm::Ecdsa {
+                curve: russh::keys::ssh_key::EcdsaCurve::NistP256,
+            },
+            Algorithm::Ecdsa {
+                curve: russh::keys::ssh_key::EcdsaCurve::NistP521,
+            },
+        ] {
+            let key = PrivateKey::random(&mut rand::rng(), algorithm.clone()).unwrap();
+            let secret = openshell_core::jwt::SecretSshHostKey::new(
+                key.to_openssh(russh::keys::ssh_key::LineEnding::default())
+                    .unwrap()
+                    .to_string(),
+            );
+            let decoded = parse_host_key(Some(&secret));
+            if matches!(
+                algorithm,
+                Algorithm::Ed25519
+                    | Algorithm::Ecdsa {
+                        curve: russh::keys::ssh_key::EcdsaCurve::NistP384
+                    }
+            ) {
+                assert_eq!(key.public_key(), decoded.unwrap().public_key());
+                let encrypted = key.encrypt(&mut rand::rng(), "test-password").unwrap();
+                let encrypted_secret = openshell_core::jwt::SecretSshHostKey::new(
+                    encrypted
+                        .to_openssh(russh::keys::ssh_key::LineEnding::default())
+                        .unwrap()
+                        .to_string(),
+                );
+                assert!(parse_host_key(Some(&encrypted_secret)).is_err());
+            } else {
+                assert!(decoded.is_err());
+            }
+        }
     }
 
     #[cfg(unix)]
     #[tokio::test]
     async fn pinned_identity_matches_direct_and_relayed_ssh_after_listener_restart() {
-        let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+        for algorithm in [
+            Algorithm::Ed25519,
+            Algorithm::Ecdsa {
+                curve: russh::keys::ssh_key::EcdsaCurve::NistP384,
+            },
+        ] {
+            let key = PrivateKey::random(&mut rand::rng(), algorithm).unwrap();
+            assert_pinned_identity_after_listener_restart(key).await;
+        }
+    }
+
+    #[cfg(unix)]
+    async fn assert_pinned_identity_after_listener_restart(key: PrivateKey) {
         let fingerprint = key
             .public_key()
             .fingerprint(russh::keys::HashAlg::Sha256)
