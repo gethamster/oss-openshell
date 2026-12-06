@@ -20,6 +20,9 @@ let
         inherit (gnu) glibc;
       };
   cc = if isMusl then stdenv.cc else gnu.gcc;
+  # Mold crashes while linking build scripts under ARM64 user-mode emulation.
+  # GNU bfd retains the same target ABI and interpreter without that threaded path.
+  linker = if stdenv.hostPlatform.isAarch64 then "bfd" else "mold";
   searchFlags =
     pkgs.lib.optionals (!isMusl) [
       "--sysroot=${sysroot}"
@@ -48,6 +51,6 @@ in
       -B${pkgs.buildPackages.binutils-unwrapped}/${target}/bin \
       ${pkgs.lib.escapeShellArgs searchFlags} \
       "$@" \
-      -fuse-ld=mold ${pkgs.lib.escapeShellArgs runtimeFlags}
+      -fuse-ld=${linker} ${pkgs.lib.escapeShellArgs runtimeFlags}
   '';
 }
