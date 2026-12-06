@@ -50,6 +50,13 @@ struct RelayGateway {
 
 #[tonic::async_trait]
 impl OpenShell for RelayGateway {
+    async fn rotate_sandbox_ssh_host_key(
+        &self,
+        _request: tonic::Request<openshell_core::proto::RotateSandboxSshHostKeyRequest>,
+    ) -> Result<Response<openshell_core::proto::RotateSandboxSshHostKeyResponse>, Status> {
+        Err(Status::unimplemented("not used by this test server"))
+    }
+
     async fn get_sandbox_provider_access_token(
         &self,
         _request: tonic::Request<openshell_core::proto::GetSandboxProviderAccessTokenRequest>,

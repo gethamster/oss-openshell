@@ -247,6 +247,8 @@ impl Audited for AddWorkspaceMemberResponse {
 
 impl Audited for BeginRootfsTarStagingResponse {}
 
+impl Audited for openshell_core::proto::RotateSandboxSshHostKeyResponse {}
+
 impl Audited for ProviderResponse {
     fn produced(&self) -> Vec<Produced<'_>> {
         stored(

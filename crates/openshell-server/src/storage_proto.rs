@@ -254,7 +254,7 @@ mod tests {
     // Hamster fork: the refresh strategy enum also carries Cursor API-key
     // exchange (7), so upstream's GitHub App installation is 8 here.
     const PUBLIC_RPC_SCHEMA_SHA256: &str =
-        "beb02952eedbe48c8bdee2398daf4c203d72db08cb542a709f2e13b257603acb";
+        "b74c39ec258cf7e6102490b5629e3cc522740db73bf3552fc4c4f260bd9c6828";
     // The storage.v2 refresh root adds retired handles and the first mint's
     // provider revision. All fields from the prior root retain their wire tags.
     const DURABLE_SCHEMA_SHA256: &str =
@@ -748,7 +748,7 @@ mod tests {
         }
         assert_eq!(
             compiled_method_count,
-            125 + PROVIDER_READINESS_RPC_SIGNATURES.len()
+            126 + PROVIDER_READINESS_RPC_SIGNATURES.len()
                 + PEER_OWNER_RPC_SIGNATURES.len()
                 + PEER_CONFIG_RPC_SIGNATURES.len()
                 + isolation_methods.len()
@@ -758,7 +758,7 @@ mod tests {
         );
         assert_eq!(
             methods.len(),
-            91 + PROVIDER_READINESS_RPC_SIGNATURES.len()
+            92 + PROVIDER_READINESS_RPC_SIGNATURES.len()
                 + PEER_OWNER_RPC_SIGNATURES.len()
                 + PEER_CONFIG_RPC_SIGNATURES.len(),
             "inventory every public gateway RPC"
@@ -768,7 +768,7 @@ mod tests {
                 .iter()
                 .filter(|method| method.starts_with("openshell.v1.OpenShell/"))
                 .count(),
-            88 + PROVIDER_READINESS_RPC_SIGNATURES.len()
+            89 + PROVIDER_READINESS_RPC_SIGNATURES.len()
                 + PEER_OWNER_RPC_SIGNATURES.len()
                 + PEER_CONFIG_RPC_SIGNATURES.len()
         );
@@ -819,7 +819,7 @@ mod tests {
                 overlap_hash.as_str(),
             ),
             (
-                (369, 32),
+                (371, 32),
                 (104, 23),
                 (88, 23),
                 PUBLIC_RPC_SCHEMA_SHA256,

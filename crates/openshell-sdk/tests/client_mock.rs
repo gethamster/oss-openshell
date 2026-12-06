@@ -266,6 +266,16 @@ fn workload_template_proto(name: &str, workspace: &str) -> proto::SandboxWorkloa
 
 #[tonic::async_trait]
 impl OpenShell for TestOpenShell {
+    async fn rotate_sandbox_ssh_host_key(
+        &self,
+        _request: tonic::Request<openshell_core::proto::RotateSandboxSshHostKeyRequest>,
+    ) -> Result<
+        tonic::Response<openshell_core::proto::RotateSandboxSshHostKeyResponse>,
+        tonic::Status,
+    > {
+        Err(tonic::Status::unimplemented("not used by this test server"))
+    }
+
     async fn get_sandbox_provider_access_token(
         &self,
         _request: tonic::Request<proto::GetSandboxProviderAccessTokenRequest>,

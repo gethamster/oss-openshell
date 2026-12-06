@@ -191,6 +191,13 @@ impl OpenShell for TestOpenShell {
         Err(Status::unimplemented("unused"))
     }
 
+    async fn rotate_sandbox_ssh_host_key(
+        &self,
+        _request: tonic::Request<openshell_core::proto::RotateSandboxSshHostKeyRequest>,
+    ) -> Result<Response<openshell_core::proto::RotateSandboxSshHostKeyResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+
     async fn suspend_sandbox(
         &self,
         _request: tonic::Request<openshell_core::proto::SuspendSandboxRequest>,

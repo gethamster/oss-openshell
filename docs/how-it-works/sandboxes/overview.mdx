@@ -894,6 +894,20 @@ supervisor or container restarts, a pod is rescheduled, or the sandbox is
 stopped and started. Deleting the sandbox removes its key. Creating another
 sandbox with the same name creates a different key.
 
+A workspace administrator can explicitly replace a stopped sandbox's host key:
+
+```shell
+openshell sandbox stop my-sandbox
+openshell sandbox rotate-ssh-host-key my-sandbox
+openshell sandbox start my-sandbox
+```
+
+Rotation generates an ECDSA P384 key and retains the sandbox ID, configuration,
+and persistent workspace. The new fingerprint and private-key reference commit
+together. A failed old-key cleanup remains recorded and is retried before the
+next start. Clients obtain the new fingerprint on their next connection and
+refresh the matching local host-key cache; SSH verification stays enabled.
+
 The gateway returns the public fingerprint in `Sandbox.host_key_fingerprint`
 from sandbox creation, lookup, and listing, and in
 `CreateSshSessionResponse.host_key_fingerprint`. The value uses OpenSSH's

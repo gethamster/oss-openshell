@@ -22,7 +22,8 @@ use openshell_core::proto::{
     EditDraftChunkResponse, ExposeServiceRequest, ImportProviderProfilesRequest,
     ImportProviderProfilesResponse, Provider, ProviderMutationReceipt, ProviderProfile,
     ProviderProfileDiagnostic, ProviderResponse, RejectDraftChunkRequest, RejectDraftChunkResponse,
-    RotateProviderCredentialRequest, RotateProviderCredentialResponse, Sandbox, SandboxResponse,
+    RotateProviderCredentialRequest, RotateProviderCredentialResponse,
+    RotateSandboxSshHostKeyRequest, RotateSandboxSshHostKeyResponse, Sandbox, SandboxResponse,
     ServiceEndpointResponse, StartSandboxRequest, StopSandboxRequest, UndoDraftChunkRequest,
     UndoDraftChunkResponse, UpdateConfigRequest, UpdateConfigResponse,
     UpdateProviderProfilesRequest, UpdateProviderProfilesResponse, UpdateProviderRequest,
@@ -170,6 +171,11 @@ fn parent<T>(response: &Response<T>) -> Result<String, Status> {
 
 #[derive(Serialize, Deserialize)]
 pub(in crate::grpc) enum Outcome {
+    SshHostKey {
+        fingerprint: String,
+        resource_version: u64,
+        previous_key_retired: bool,
+    },
     Sandbox {
         id: String,
         changed: bool,
@@ -526,6 +532,37 @@ sandbox_mutation!(
     StopSandboxRequest,
     "StopSandbox",
     sandbox::handle_stop_sandbox
+);
+// The replay record contains only the exact public rotation result.
+sandbox_scoped_mutation!(
+    RotateSandboxSshHostKeyRequest,
+    RotateSandboxSshHostKeyResponse,
+    "RotateSandboxSshHostKey",
+    super::super::ssh_key_rotation::handle,
+    Admin,
+    |response: &Response<RotateSandboxSshHostKeyResponse>| {
+        let value = response.get_ref();
+        Ok(Outcome::SshHostKey {
+            fingerprint: value.host_key_fingerprint.clone(),
+            resource_version: value.resource_version,
+            previous_key_retired: value.previous_key_retired,
+        })
+    },
+    async |_store: &Store, outcome: Outcome| {
+        let Outcome::SshHostKey {
+            fingerprint,
+            resource_version,
+            previous_key_retired,
+        } = outcome
+        else {
+            return Err(replay_unavailable());
+        };
+        Ok(RotateSandboxSshHostKeyResponse {
+            host_key_fingerprint: fingerprint,
+            resource_version,
+            previous_key_retired,
+        })
+    }
 );
 
 macro_rules! attachment_mutation {

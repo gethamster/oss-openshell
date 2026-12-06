@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Sandbox-lifetime SSH identities. Public objects contain only fingerprints;
+//! Persisted SSH identities. Public objects contain only fingerprints;
 //! the credential driver owns private keys and this internal row owns handles.
 
 use std::collections::HashMap;
@@ -26,6 +26,10 @@ const OBJECT_TYPE: &str = "sandbox_ssh_identity_v1";
 const CANDIDATE_TYPE: &str = "sandbox_ssh_identity_candidate_v1";
 const CREDENTIAL_KEY: &str = "SSH_HOST_PRIVATE_KEY";
 
+mod rotation;
+#[cfg(test)]
+mod rotation_tests;
+
 #[derive(Clone)]
 pub struct SshIdentityStore {
     store: Arc<Store>,
@@ -37,6 +41,8 @@ pub struct SshIdentityStore {
     /// Test-only failure for the next identity lock acquisition.
     #[cfg(test)]
     lock_failure: Arc<StdMutex<Option<PersistenceError>>>,
+    #[cfg(test)]
+    rotation_commit_reply_failure: Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[cfg(test)]
@@ -47,7 +53,7 @@ mod tests {
     use openshell_core::{SandboxSessionId, sandbox_generation::SandboxGenerationId};
     use std::time::Duration;
 
-    async fn fixture() -> SshIdentityStore {
+    pub(super) async fn fixture() -> SshIdentityStore {
         let store = Arc::new(Store::connect("sqlite::memory:").await.unwrap());
         let config = crate::Config::new(None)
             .with_credential_drivers(["test-static"])
@@ -58,7 +64,7 @@ mod tests {
         SshIdentityStore::new(store, credentials)
     }
 
-    fn sandbox(id: &str) -> Sandbox {
+    pub(super) fn sandbox(id: &str) -> Sandbox {
         named_sandbox(id, "same-name")
     }
 
@@ -74,7 +80,7 @@ mod tests {
         }
     }
 
-    fn authentication() -> SandboxLaunchAuthentication {
+    pub(super) fn authentication() -> SandboxLaunchAuthentication {
         SandboxLaunchAuthentication {
             supervisor: SupervisorAuthBundle {
                 session_id: SandboxSessionId::new(),
@@ -538,6 +544,8 @@ impl SshIdentityStore {
             mutations: Arc::default(),
             #[cfg(test)]
             lock_failure: Arc::default(),
+            #[cfg(test)]
+            rotation_commit_reply_failure: Arc::default(),
         }
     }
 
@@ -655,6 +663,7 @@ impl SshIdentityStore {
                 "sandbox SSH identity does not match its stored key",
             ));
         }
+        self.retire_candidates_locked(sandbox, &identity).await?;
         if sandbox.host_key_fingerprint.is_empty() {
             let fingerprint = identity.fingerprint;
             *sandbox = self

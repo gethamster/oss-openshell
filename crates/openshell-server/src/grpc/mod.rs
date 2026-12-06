@@ -12,6 +12,7 @@ mod provider_credentials;
 pub mod provider_readiness;
 mod sandbox;
 pub mod secret;
+mod ssh_key_rotation;
 pub mod supervisor_host;
 pub use sandbox::mint_persisted_authentication;
 mod service;
@@ -557,6 +558,18 @@ impl OpenShell for OpenShellService {
                 [mutation_audit::requested("sandbox", &request.name)],
             )
         };
+        mutation_audit::audited(targets, mutation_replay::run(&self.state, request)).await
+    }
+
+    async fn rotate_sandbox_ssh_host_key(
+        &self,
+        request: Request<openshell_core::proto::RotateSandboxSshHostKeyRequest>,
+    ) -> Result<Response<openshell_core::proto::RotateSandboxSshHostKeyResponse>, Status> {
+        let input = request.get_ref();
+        let targets = mutation_audit::scoped(
+            input.workspace_scope.as_ref(),
+            [mutation_audit::requested("sandbox", &input.name)],
+        );
         mutation_audit::audited(targets, mutation_replay::run(&self.state, request)).await
     }
 
