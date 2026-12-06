@@ -22,13 +22,15 @@
 //! skip; legacy TLS-only state → add the JWT signing material; partial
 //! state → error with a recovery hint; nothing present → generate and write.
 
-use clap::Args;
+use clap::{Args, ValueEnum};
 use k8s_openapi::ByteString;
 use k8s_openapi::api::core::v1::{ConfigMap, Secret};
 use kube::Client;
 use kube::api::{Api, ObjectMeta, PostParams};
 use miette::{IntoDiagnostic, Result, WrapErr};
-use openshell_bootstrap::pki::{DEFAULT_SERVER_SANS, PkiBundle, generate_pki};
+use openshell_bootstrap::pki::{
+    DEFAULT_SERVER_SANS, JwtKeyAlgorithm, PkiBundle, generate_pki_with_jwt_algorithm,
+};
 use openshell_core::paths::{create_dir_restricted, set_file_owner_only};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -69,6 +71,13 @@ pub struct CertgenArgs {
     #[arg(long, conflicts_with = "output_dir")]
     jwt_only: bool,
 
+    /// Key type of a newly generated sandbox-JWT signing key. Existing keys
+    /// are never replaced. Choose `p384` only when every sandbox runtime image
+    /// this gateway launches verifies P-384; published upstream runtime images
+    /// verify only Ed25519.
+    #[arg(long, value_enum, default_value_t = JwtKeyArg::Ed25519)]
+    jwt_key_algorithm: JwtKeyArg,
+
     /// Extra Subject Alternative Name for the server certificate. Repeatable.
     /// Auto-detected as an IP address or DNS name.
     #[arg(long = "server-san", value_name = "SAN")]
@@ -107,6 +116,22 @@ pub struct CertgenArgs {
     backend_ca_fail_on_timeout: bool,
 }
 
+/// `--jwt-key-algorithm` values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum JwtKeyArg {
+    Ed25519,
+    P384,
+}
+
+impl From<JwtKeyArg> for JwtKeyAlgorithm {
+    fn from(value: JwtKeyArg) -> Self {
+        match value {
+            JwtKeyArg::Ed25519 => Self::Ed25519,
+            JwtKeyArg::P384 => Self::P384,
+        }
+    }
+}
+
 pub async fn run(args: CertgenArgs) -> Result<()> {
     tracing_subscriber::fmt()
         .with_ansi(openshell_core::color::stdout_ansi())
@@ -115,16 +140,17 @@ pub async fn run(args: CertgenArgs) -> Result<()> {
         )
         .init();
 
+    let jwt_algorithm = args.jwt_key_algorithm.into();
     if args.dry_run {
-        let bundle = generate_pki(&args.server_sans)?;
+        let bundle = generate_pki_with_jwt_algorithm(&args.server_sans, jwt_algorithm)?;
         print_bundle(&bundle);
         return Ok(());
     }
 
     if let Some(dir) = args.output_dir.as_deref() {
-        run_local(dir, &args.server_sans)
+        run_local(dir, &args.server_sans, jwt_algorithm)
     } else {
-        let bundle = generate_pki(&args.server_sans)?;
+        let bundle = generate_pki_with_jwt_algorithm(&args.server_sans, jwt_algorithm)?;
         run_kubernetes(&args, &bundle).await?;
 
         if let Some(ref cm_name) = args.backend_ca_configmap_name {
@@ -652,8 +678,9 @@ fn decide_local(tls_present: usize, jwt_present: usize) -> LocalAction {
     }
 }
 
-fn run_local(dir: &Path, server_sans: &[String]) -> Result<()> {
+fn run_local(dir: &Path, server_sans: &[String], jwt_algorithm: JwtKeyAlgorithm) -> Result<()> {
     let paths = LocalPaths::resolve(dir);
+    let generate = || generate_pki_with_jwt_algorithm(server_sans, jwt_algorithm);
 
     let bundle = match decide_local(paths.tls_existence_count(), paths.jwt_existence_count()) {
         LocalAction::Skip => {
@@ -661,7 +688,7 @@ fn run_local(dir: &Path, server_sans: &[String]) -> Result<()> {
             if missing_sans.is_empty() {
                 info!(dir = %dir.display(), "PKI files already exist, skipping.");
             } else {
-                let bundle = generate_pki(server_sans)?;
+                let bundle = generate()?;
                 write_local_tls_bundle(&bundle, &paths)?;
                 info!(
                     dir = %dir.display(),
@@ -672,7 +699,7 @@ fn run_local(dir: &Path, server_sans: &[String]) -> Result<()> {
             read_local_bundle(&paths)?
         }
         LocalAction::CreateJwtOnly => {
-            let bundle = generate_pki(server_sans)?;
+            let bundle = generate()?;
             let missing_sans = missing_required_server_sans(&paths, server_sans)?;
             if missing_sans.is_empty() {
                 write_local_jwt_bundle(&bundle, &paths)?;
@@ -695,7 +722,7 @@ fn run_local(dir: &Path, server_sans: &[String]) -> Result<()> {
             ));
         }
         LocalAction::CreateAll => {
-            let bundle = generate_pki(server_sans)?;
+            let bundle = generate()?;
             write_local_bundle(dir, &bundle, &paths)?;
             info!(dir = %dir.display(), "PKI files created.");
             bundle
@@ -984,8 +1011,39 @@ mod tests {
         missing_required_server_sans, read_local_bundle, staging_temp_dir, tls_secret,
         write_local_bundle, write_local_jwt_bundle, write_local_tls_bundle,
     };
-    use openshell_bootstrap::pki::generate_pki;
+    use openshell_bootstrap::pki::{JwtKeyAlgorithm, generate_pki};
     use std::path::Path;
+
+    #[test]
+    fn new_sandbox_jwt_keys_default_to_ed25519_and_p384_is_explicit() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Cli {
+            #[command(flatten)]
+            args: super::CertgenArgs,
+        }
+        let parse = |extra: &[&str]| {
+            let argv = ["generate-certs", "--output-dir", "pki"]
+                .iter()
+                .chain(extra);
+            JwtKeyAlgorithm::from(Cli::try_parse_from(argv).unwrap().args.jwt_key_algorithm)
+        };
+        assert_eq!(parse(&[]), JwtKeyAlgorithm::Ed25519);
+        assert_eq!(
+            parse(&["--jwt-key-algorithm", "p384"]),
+            JwtKeyAlgorithm::P384
+        );
+        assert!(
+            Cli::try_parse_from([
+                "generate-certs",
+                "--output-dir",
+                "pki",
+                "--jwt-key-algorithm",
+                "rsa"
+            ])
+            .is_err()
+        );
+    }
 
     // ── Kubernetes-mode decision ──
 

@@ -4760,6 +4760,7 @@ name = "openshell-bootstrap"
 version = "0.0.0"
 dependencies = [
  "bytes",
+ "jsonwebtoken",
  "miette",
  "openshell-core",
  "openshell-crypto",
