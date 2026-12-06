@@ -1017,7 +1017,11 @@ fn sandbox_ssh_kex_option() -> Result<String> {
 }
 
 fn sandbox_ssh_kex_from_supported(supported: &str) -> Result<String> {
-    const ALLOWED: &[&str] = &["mlkem768x25519-sha256", "ecdh-sha2-nistp384"];
+    const ALLOWED: &[&str] = &[
+        "mlkem768x25519-sha256",
+        "ecdh-sha2-nistp384",
+        "diffie-hellman-group18-sha512",
+    ];
     let available: std::collections::HashSet<_> = supported.lines().collect();
     if !available.contains("ecdh-sha2-nistp384") {
         return Err(miette::miette!(
@@ -1485,6 +1489,15 @@ mod tests {
         );
         assert!(
             sandbox_ssh_kex_from_supported("mlkem768x25519-sha256\ncurve25519-sha256\n").is_err()
+        );
+    }
+
+    #[test]
+    fn sandbox_ssh_kex_keeps_the_8192_bit_kata_fallback_without_weak_curves() {
+        let supported = "ecdh-sha2-nistp256\ncurve25519-sha256\ndiffie-hellman-group14-sha256\ndiffie-hellman-group18-sha512\necdh-sha2-nistp384\n";
+        assert_eq!(
+            sandbox_ssh_kex_from_supported(supported).unwrap(),
+            "KexAlgorithms=ecdh-sha2-nistp384,diffie-hellman-group18-sha512"
         );
     }
 
