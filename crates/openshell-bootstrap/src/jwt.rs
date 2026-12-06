@@ -4,10 +4,10 @@
 //! Gateway-minted JWT signing-key generation.
 //!
 //! The gateway mints per-sandbox identity tokens (see PR 2 of the
-//! per-sandbox identity series, issue #1354) signed with an Ed25519
-//! keypair supported for compatibility. New gateway installations use P-384
-//! keys generated once at initialization and persisted alongside the
-//! existing PKI bundle. The signing key never leaves the gateway; the
+//! per-sandbox identity series, issue #1354) signed with an Ed25519 or
+//! P-384 keypair generated once at initialization and persisted alongside
+//! the existing PKI bundle. New installations use Ed25519 unless their
+//! sandbox runtimes verify P-384 (see `pki::JwtKeyAlgorithm`). The signing key never leaves the gateway; the
 //! public key plus a stable `kid` are consumed by the gateway's own
 //! validator and any future external verifiers.
 
@@ -31,8 +31,7 @@ pub struct JwtKeyMaterial {
     pub kid: String,
 }
 
-/// Generate a legacy Ed25519 JWT signing key for compatibility.
-/// New gateway initialization uses [`generate_p384_jwt_key`].
+/// Generate an Ed25519 JWT signing key, which every sandbox runtime verifies.
 ///
 /// Output PEM is in the formats `jsonwebtoken` consumes via
 /// `EncodingKey::from_ed_pem` (signing) and `DecodingKey::from_ed_pem`
@@ -45,7 +44,7 @@ pub fn generate_jwt_key() -> Result<JwtKeyMaterial> {
     key_material(keypair)
 }
 
-/// Generate a P-384 signing key for new gateway installations.
+/// Generate a P-384 signing key for installations whose sandbox runtimes verify it.
 ///
 /// # Errors
 /// Returns an error when the configured cryptography backend cannot create a key.

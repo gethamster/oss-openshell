@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::jwt::{JwtKeyMaterial, generate_p384_jwt_key};
+use crate::jwt::{JwtKeyMaterial, generate_jwt_key, generate_p384_jwt_key};
 use miette::{IntoDiagnostic, Result, WrapErr};
 use rcgen::{
     BasicConstraints, CertificateParams, DnType, IsCa, KeyUsagePurpose, SanType, string::Ia5String,
@@ -18,9 +18,9 @@ pub struct PkiBundle {
     pub server_key_pem: String,
     pub client_cert_pem: String,
     pub client_key_pem: String,
-    /// PKCS#8 PEM P-384 private key for minting per-sandbox JWTs.
+    /// PKCS#8 PEM private key for minting per-sandbox JWTs.
     pub jwt_signing_key_pem: String,
-    /// SPKI PEM P-384 public key, paired with `jwt_signing_key_pem`.
+    /// SPKI PEM public key, paired with `jwt_signing_key_pem`.
     pub jwt_public_key_pem: String,
     /// Stable identifier embedded in the `kid` header of every minted JWT.
     pub jwt_key_id: String,
@@ -44,6 +44,25 @@ pub const DEFAULT_SERVER_SANS: &[&str] = &[
     "::1",
 ];
 
+/// Key type of the sandbox JWT signing key a new installation generates.
+///
+/// Sandbox runtimes verify gateway-minted session tokens with the public key.
+/// Published upstream runtime images verify only Ed25519, so new installations
+/// keep Ed25519 unless every sandbox runtime they launch verifies P-384.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum JwtKeyAlgorithm {
+    #[default]
+    Ed25519,
+    P384,
+}
+
+/// Generate a complete PKI bundle with the default sandbox JWT key type.
+///
+/// See [`generate_pki_with_jwt_algorithm`].
+pub fn generate_pki(extra_sans: &[String]) -> Result<PkiBundle> {
+    generate_pki_with_jwt_algorithm(extra_sans, JwtKeyAlgorithm::default())
+}
+
 /// Generate a complete PKI bundle: CA, server cert, and client cert.
 ///
 /// `extra_sans` are additional Subject Alternative Names to add to the server
@@ -52,7 +71,10 @@ pub const DEFAULT_SERVER_SANS: &[&str] = &[
 /// Certificate validity uses the `rcgen` defaults (1975–4096), which effectively
 /// never expire. This is appropriate for an internal dev-cluster PKI where certs
 /// are ephemeral to the cluster's lifetime.
-pub fn generate_pki(extra_sans: &[String]) -> Result<PkiBundle> {
+pub fn generate_pki_with_jwt_algorithm(
+    extra_sans: &[String],
+    jwt_algorithm: JwtKeyAlgorithm,
+) -> Result<PkiBundle> {
     // --- CA ---
     let ca_key = openshell_crypto::pki::generate_keypair()
         .into_diagnostic()
@@ -112,12 +134,16 @@ pub fn generate_pki(extra_sans: &[String]) -> Result<PkiBundle> {
             .into_diagnostic()
             .wrap_err("failed to sign client certificate")?;
 
-    // --- JWT signing key (P-384, used to mint per-sandbox identity tokens) ---
+    // --- JWT signing key (used to mint per-sandbox identity tokens) ---
     let JwtKeyMaterial {
         signing_key_pem: jwt_signing_key_pem,
         public_key_pem: jwt_public_key_pem,
         kid: jwt_key_id,
-    } = generate_p384_jwt_key().wrap_err("failed to generate JWT signing key")?;
+    } = match jwt_algorithm {
+        JwtKeyAlgorithm::Ed25519 => generate_jwt_key(),
+        JwtKeyAlgorithm::P384 => generate_p384_jwt_key(),
+    }
+    .wrap_err("failed to generate JWT signing key")?;
 
     Ok(PkiBundle {
         ca_cert_pem: ca_cert.pem(),
@@ -174,6 +200,24 @@ mod tests {
         assert!(bundle.jwt_signing_key_pem.contains("BEGIN PRIVATE KEY"));
         assert!(bundle.jwt_public_key_pem.contains("BEGIN PUBLIC KEY"));
         assert_eq!(bundle.jwt_key_id.len(), 32, "kid is 16 bytes hex-encoded");
+    }
+
+    #[test]
+    fn generate_pki_defaults_to_an_ed25519_jwt_key_and_p384_is_opt_in() {
+        use jsonwebtoken::Algorithm;
+        let algorithm = |bundle: &PkiBundle| {
+            openshell_crypto::jwt::signing_key_from_pem(
+                bundle.jwt_signing_key_pem.as_bytes(),
+                bundle.jwt_public_key_pem.as_bytes(),
+            )
+            .expect("matching JWT key pair")
+            .0
+        };
+        let default = generate_pki(&[]).expect("generate_pki failed");
+        assert_eq!(algorithm(&default), Algorithm::EdDSA);
+        let p384 = generate_pki_with_jwt_algorithm(&[], JwtKeyAlgorithm::P384)
+            .expect("generate_pki failed");
+        assert_eq!(algorithm(&p384), Algorithm::ES384);
     }
 
     #[test]

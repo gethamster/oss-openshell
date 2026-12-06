@@ -24,6 +24,7 @@ tokio = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+jsonwebtoken = { workspace = true }
 x509-parser = "0.16"
 
 [lints]
