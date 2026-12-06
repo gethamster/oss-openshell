@@ -6,6 +6,7 @@
 use crate::client::{ContainerListEntry, PodmanApiError, PodmanClient, VolumeInspect};
 use crate::config::{PodmanComputeConfig, podman_image_pull_policy};
 use crate::container::{self, LABEL_MANAGED_FILTER, LABEL_SANDBOX_ID, PodmanSandboxDriverConfig};
+use crate::gateway_ca::{self, GatewayCa};
 use crate::watcher::{
     self, LifecycleEventFences, WatchStream, driver_sandbox_from_inspect,
     driver_sandbox_from_list_entry,
@@ -58,6 +59,21 @@ impl PodmanEndpointEnvironment {
         match self {
             Self::LinuxHost => "127.0.0.1",
             Self::PodmanMachine => "host.containers.internal",
+        }
+    }
+}
+
+async fn retire_gateway_ca_secrets(client: &PodmanClient, sandbox_id: &str, keep: Option<&str>) {
+    let names = match client.secret_names().await {
+        Ok(names) => names,
+        Err(error) => {
+            warn!(sandbox_id, %error, "Could not list retired gateway CA secrets");
+            return;
+        }
+    };
+    for name in names {
+        if gateway_ca::belongs_to(&name, sandbox_id) && keep != Some(name.as_str()) {
+            cleanup_tls_secrets(client, &[name]).await;
         }
     }
 }
@@ -347,36 +363,6 @@ async fn cleanup_sandbox_proxy_auth_secret(client: &PodmanClient, secret_name: &
             "Failed to remove Podman sandbox proxy-auth secret"
         );
     }
-}
-
-async fn create_tls_secrets(
-    client: &PodmanClient,
-    config: &PodmanComputeConfig,
-    names: &[String; 1],
-) -> Result<(), ComputeDriverError> {
-    let paths = [config.guest_tls_ca.as_deref()];
-    let mut created = 0usize;
-    for (name, path) in names.iter().zip(paths.iter()) {
-        let Some(p) = path else { continue };
-        let result = async {
-            let data = std::fs::read(p).map_err(|e| {
-                ComputeDriverError::Message(format!("read TLS file '{}': {e}", p.display()))
-            })?;
-            client
-                .create_secret(name, &data)
-                .await
-                .map_err(ComputeDriverError::from)
-        }
-        .await;
-        if let Err(e) = result {
-            for prev in &names[..created] {
-                let _ = client.remove_secret(prev).await;
-            }
-            return Err(e);
-        }
-        created += 1;
-    }
-    Ok(())
 }
 
 async fn cleanup_tls_secrets(client: &PodmanClient, names: &[String]) {
@@ -1074,8 +1060,16 @@ impl PodmanComputeDriver {
         )
     )]
     pub async fn create_sandbox(&self, sandbox: &DriverSandbox) -> Result<(), ComputeDriverError> {
-        self.create_sandbox_with_existing_token(sandbox, None, None, None)
-            .await
+        let gateway_ca = GatewayCa::read(&self.config).await?;
+        self.create_sandbox_with_existing_token(
+            sandbox,
+            None,
+            None,
+            None,
+            gateway_ca.as_ref(),
+            false,
+        )
+        .await
     }
 
     /// Provision a replacement while retaining the existing token secret.
@@ -1087,6 +1081,8 @@ impl PodmanComputeDriver {
         existing_token_secret: Option<&str>,
         restart_generation: Option<&str>,
         existing_workload_container_id: Option<&str>,
+        gateway_ca: Option<&GatewayCa>,
+        replace_workload: bool,
     ) -> Result<(), ComputeDriverError> {
         let span_status = openshell_otel::ErrorStatusGuard::current();
         let reuse_existing_resources = restart_generation.is_some();
@@ -1426,45 +1422,19 @@ impl PodmanComputeDriver {
                         }
                     };
 
-                let tls_secret_names = self
-                    .config
-                    .tls_enabled()
-                    .then(|| container::tls_secret_names(&sandbox.id));
-                let tls_secrets_owned = if let Some(names) = &tls_secret_names {
-                    if reuse_existing_resources {
-                        // The renamed stopped pair still owns the per-sandbox
-                        // TLS secret under the same sandbox id, and the
-                        // gateway CA it carries is unchanged; the replacement
-                        // pair reuses it instead of colliding on the name.
-                        if !self
-                            .client
-                            .secret_exists(&names[0])
-                            .await
-                            .map_err(ComputeDriverError::from)?
-                        {
-                            return Err(ComputeDriverError::Precondition(
-                                "Podman trust replacement requires the existing TLS CA secret"
-                                    .into(),
-                            ));
-                        }
-                        false
-                    } else {
-                        if let Err(e) = create_tls_secrets(&self.client, &self.config, names).await
-                        {
-                            cleanup_created().await;
-                            return Err(e);
-                        }
-                        true
-                    }
-                } else {
-                    false
-                };
+                let tls_secret_names = gateway_ca.map(|ca| [ca.secret_name(&sandbox.id)]);
+                if let (Some(ca), Some([name])) = (gateway_ca, &tls_secret_names)
+                    && let Err(error) = self.client.ensure_public_secret(name, &ca.pem).await
+                {
+                    cleanup_created().await;
+                    return Err(error.into());
+                }
 
                 let cleanup_all = || async {
                     cleanup_created().await;
-                    if tls_secrets_owned && let Some(names) = &tls_secret_names {
-                        cleanup_tls_secrets(&self.client, names).await;
-                    }
+                    // A lost reply may leave a committed supervisor using this
+                    // immutable secret. Retain it for retry; successful
+                    // replacement or sandbox deletion retires unused versions.
                 };
 
                 let specs = container::build_isolation_specs(container::IsolationSpecInput {
@@ -1511,10 +1481,12 @@ impl PodmanComputeDriver {
                             .await?;
                         control_owned.store(true, std::sync::atomic::Ordering::Relaxed);
                     }
-                    // Supervisor-only trust reconciliation reuses the stopped
-                    // workload container together with its volumes, secrets,
-                    // and workspace data. Only the supervisor is replaced.
-                    let workload_id = if let Some(existing) = existing_workload_container_id {
+                    // Trust-only refresh reuses the workload. Runtime refresh
+                    // creates its replacement while retaining the old rootfs
+                    // under its recovery name and reusing named volumes.
+                    let workload_id = if let Some(existing) =
+                        existing_workload_container_id.filter(|_| !replace_workload)
+                    {
                         existing.to_string()
                     } else {
                         let id = self.client.create_typed_container(&specs.workload).await?;
@@ -1536,6 +1508,7 @@ impl PodmanComputeDriver {
                         .and_then(|spec| {
                             decode_launch_authentication(&spec.launch_authentication)
                         })?;
+                    specs.record_gateway_ca_generation(gateway_ca::generation(gateway_ca));
                     let archives = crate::isolation::bootstrap_archives(
                         crate::isolation::BootstrapArchivesInput {
                             runtime_initiated: true,
@@ -1567,7 +1540,7 @@ impl PodmanComputeDriver {
                             )
                             .await?;
                     }
-                    if managed_workspace && existing_workload_container_id.is_none() {
+                    if managed_workspace && !reuse_existing_resources {
                         self.client
                             .copy_to_container(&workload_id, "/sandbox", archives.workspace)
                             .await?;
@@ -1847,37 +1820,80 @@ impl PodmanComputeDriver {
     }
 
     /// Whether the trusted supervisor of a sandbox predates the gateway's
-    /// current destination-trust bundle. A missing supervisor or a missing
+    /// current gateway CA or destination-trust bundle. A missing supervisor or a missing
     /// generation label (a supervisor created before this labeling existed)
     /// counts as stale: only the supervisor is recreated to refresh it, never
     /// the workload or its data.
     async fn supervisor_network_trust_stale(
         &self,
         sandbox_id: &str,
+        gateway_ca: Option<&GatewayCa>,
     ) -> Result<bool, ComputeDriverError> {
         let supervisor = crate::isolation::supervisor_name(sandbox_id);
         match self.client.inspect_container(&supervisor).await {
-            Ok(inspect) => Ok(inspect
-                .config
-                .labels
-                .get(NETWORK_SUPERVISOR_TRUST_GENERATION_KEY)
-                .map(String::as_str)
-                != Some(self.expected_network_trust_generation())),
+            Ok(inspect) => {
+                let labels = &inspect.config.labels;
+                let ca = labels.get(gateway_ca::GENERATION_LABEL).map(String::as_str);
+                Ok(labels
+                    .get(NETWORK_SUPERVISOR_TRUST_GENERATION_KEY)
+                    .map(String::as_str)
+                    != Some(self.expected_network_trust_generation())
+                    || ((gateway_ca.is_some() || ca.is_some())
+                        && ca != Some(gateway_ca::generation(gateway_ca))))
+            }
             Err(PodmanApiError::NotFound(_)) => Ok(true),
             Err(error) => Err(error.into()),
         }
     }
 
-    /// Recreate only the trusted supervisor of a stopped pair so the start
-    /// picks up the gateway's current destination-trust bundle. The workload
-    /// container, its volumes, its secrets, and its workspace data are never
-    /// replaced: the additional CA bundle is mounted only into the supervisor.
-    async fn replace_supervisor_for_network_trust(
+    /// A changed immutable runtime image needs a new bind mount. Never overwrite
+    /// a cached binary that an existing container may still have mounted.
+    async fn workload_runtime_stale(
+        &self,
+        workload: &ContainerListEntry,
+    ) -> Result<bool, ComputeDriverError> {
+        if workload
+            .names
+            .iter()
+            .any(|name| crate::runtime_refresh::is_rollback(name))
+        {
+            return Ok(true);
+        }
+        self.client
+            .pull_image(
+                &self.config.sandbox_runtime_image,
+                runtime_image_pull_policy(&self.config.sandbox_runtime_image),
+            )
+            .await?;
+        let image = self
+            .client
+            .inspect_image(&self.config.sandbox_runtime_image)
+            .await?;
+        if image.id.is_empty() {
+            return Err(ComputeDriverError::Precondition(
+                "sandbox runtime image has no immutable ID".into(),
+            ));
+        }
+        let expected =
+            openshell_core::driver_utils::supervisor_cache_path("podman-sandbox", &image.id)
+                .map_err(ComputeDriverError::Precondition)?;
+        Ok(workload
+            .labels
+            .get("openshell.ai/runtime-binary-source")
+            .map(String::as_str)
+            != expected.to_str())
+    }
+
+    /// Refresh the stopped pair's trust and, when requested, its immutable
+    /// runtime mount. Retain the old workload rootfs and reuse named volumes.
+    async fn replace_stopped_pair(
         &self,
         old_workload: &ContainerListEntry,
         durable_sandbox: &DriverSandbox,
         generation: &openshell_core::sandbox_generation::SandboxGenerationId,
         encoded_authentication: &[u8],
+        gateway_ca: Option<&GatewayCa>,
+        replace_workload: bool,
     ) -> Result<(), ComputeDriverError> {
         if durable_sandbox.id
             != old_workload
@@ -1936,6 +1952,35 @@ impl PodmanComputeDriver {
             .expect("validated durable snapshot has a spec")
             .launch_authentication = encoded_authentication.to_vec();
 
+        let workload_rollback_name =
+            crate::runtime_refresh::rollback_name(&durable_sandbox.id, generation.as_str());
+        let canonical_workload = validated_container_name(durable_sandbox)?;
+        if replace_workload {
+            let inspected = self.client.inspect_container(&old_workload.id).await?;
+            crate::runtime_refresh::validate_workspace(&inspected, &durable_sandbox.id)?;
+            if !crate::runtime_refresh::is_rollback(&inspected.name) {
+                match self
+                    .client
+                    .rename_container(&old_workload.id, &workload_rollback_name)
+                    .await
+                {
+                    Ok(()) => {}
+                    Err(error) => {
+                        // Reconcile a committed rename whose reply was lost.
+                        let renamed = self.client.inspect_container(&workload_rollback_name).await;
+                        if !renamed.is_ok_and(|backup| {
+                            backup.id == old_workload.id && !backup.state.running
+                        }) {
+                            return Err(error.into());
+                        }
+                    }
+                }
+            } else if inspected.name.trim_start_matches('/') != workload_rollback_name {
+                return Err(ComputeDriverError::Precondition(
+                    "retained workload belongs to a different refresh generation".into(),
+                ));
+            }
+        }
         let supervisor_rollback_name =
             format!("openshell-supervisor-rollback-{}", uuid::Uuid::new_v4());
         if previous_supervisor.is_some()
@@ -1944,6 +1989,12 @@ impl PodmanComputeDriver {
                 .rename_container(&canonical_supervisor, &supervisor_rollback_name)
                 .await
         {
+            if replace_workload {
+                let _ = self
+                    .client
+                    .rename_container(&workload_rollback_name, &canonical_workload)
+                    .await;
+            }
             return Err(error.into());
         }
 
@@ -1953,9 +2004,23 @@ impl PodmanComputeDriver {
                 existing_token,
                 Some(generation.as_str()),
                 Some(&old_workload.id),
+                gateway_ca,
+                replace_workload,
             )
             .await;
         if let Err(error) = provisioned {
+            if replace_workload {
+                // Restore only if creation did not commit a new canonical workload.
+                // Otherwise keep the deterministic backup for retry/recovery.
+                if matches!(
+                    self.client.inspect_container(&canonical_workload).await,
+                    Err(PodmanApiError::NotFound(_))
+                ) {
+                    self.client
+                        .rename_container(&workload_rollback_name, &canonical_workload)
+                        .await?;
+                }
+            }
             // The stopped workload and all of its resources were retained.
             // Restore the canonical supervisor name so a failed replacement
             // has no externally observable provisioning change.
@@ -2007,6 +2072,10 @@ impl PodmanComputeDriver {
                  and can be removed manually: {error}"
             )));
         }
+        if let Some(ca) = gateway_ca {
+            let keep = ca.secret_name(&durable_sandbox.id);
+            retire_gateway_ca_secrets(&self.client, &durable_sandbox.id, Some(&keep)).await;
+        }
         Ok(())
     }
 
@@ -2049,12 +2118,47 @@ impl PodmanComputeDriver {
                     .to_string(),
             )));
         }
-        let container = self
-            .find_container(sandbox_id)
-            .await?
-            .ok_or(ComputeDriverError::NotFound)?;
+        let gateway_ca = if launch_authentication.is_some() {
+            GatewayCa::read(&self.config).await?
+        } else {
+            None
+        };
+        let container = match self.find_container(sandbox_id).await? {
+            Some(container) => container,
+            None if launch_authentication.is_some() && durable_sandbox.is_some() => {
+                let backup = self
+                    .client
+                    .inspect_container(&crate::runtime_refresh::rollback_name(
+                        sandbox_id,
+                        generation.as_str(),
+                    ))
+                    .await?;
+                if backup.state.running
+                    || backup
+                        .config
+                        .labels
+                        .get(LABEL_SANDBOX_ID)
+                        .map(String::as_str)
+                        != Some(sandbox_id)
+                {
+                    return Err(ComputeDriverError::Precondition(
+                        "runtime refresh backup identity did not match the stopped sandbox".into(),
+                    ));
+                }
+                ContainerListEntry {
+                    id: backup.id,
+                    names: vec![backup.name],
+                    state: backup.state.status,
+                    labels: backup.config.labels,
+                    ports: None,
+                    networks: None,
+                    exit_code: backup.state.exit_code,
+                }
+            }
+            None => return Err(ComputeDriverError::NotFound),
+        };
         self.admit_container_resources(&container.id).await?;
-        let workload_running = container.state == "running";
+        let mut workload_running = container.state == "running";
         if workload_running {
             let supervisor = self
                 .client
@@ -2096,26 +2200,44 @@ impl PodmanComputeDriver {
             self.client.stop_container(&container.id, 0).await?;
             self.wait_for_container_stopped(sandbox_id, &container.id)
                 .await?;
+            // An interrupted replacement can leave a started workload with
+            // an absent supervisor. Reconcile that now-stopped pair below.
+            workload_running = false;
         }
         // A user-driven start of a stopped sandbox mints fresh launch
         // credentials. When the trusted supervisor predates the gateway's
-        // current destination-trust bundle (including supervisors created
-        // before generation labels existed), recreate only the supervisor so
-        // stop/start picks up the current additional CA bundle. The workload
-        // container, its volumes, and its workspace data are never replaced.
+        // current CA, destination trust, or runtime image, reconcile it from
+        // the durable snapshot. Runtime changes retain the stopped workload
+        // rootfs under a recovery name and reuse its named volumes.
         // Recovery without fresh credentials and running sandboxes keep their
         // existing supervisor and bundle unchanged.
+        let replace_workload =
+            if !workload_running && launch_authentication.is_some() && durable_sandbox.is_some() {
+                self.workload_runtime_stale(&container).await?
+            } else {
+                false
+            };
         if !workload_running
             && launch_authentication.is_some()
-            && let Some(durable_sandbox) = durable_sandbox
-            && self.supervisor_network_trust_stale(sandbox_id).await?
+            && (durable_sandbox.is_some() || gateway_ca.is_some())
+            && (replace_workload
+                || self
+                    .supervisor_network_trust_stale(sandbox_id, gateway_ca.as_ref())
+                    .await?)
         {
+            let durable_sandbox = durable_sandbox.ok_or_else(|| {
+                ComputeDriverError::Precondition(
+                    "gateway CA refresh requires a durable sandbox snapshot".into(),
+                )
+            })?;
             let result = self
-                .replace_supervisor_for_network_trust(
+                .replace_stopped_pair(
                     &container,
                     durable_sandbox,
                     &generation,
                     encoded_authentication,
+                    gateway_ca.as_ref(),
+                    replace_workload,
                 )
                 .await;
             return span_status.finish(result);
@@ -2280,6 +2402,9 @@ impl PodmanComputeDriver {
             )
             .await;
             cleanup_tls_secrets(&self.client, &container::tls_secret_names(sandbox_id)).await;
+            if self.config.tls_enabled() {
+                retire_gateway_ca_secrets(&self.client, sandbox_id, None).await;
+            }
             self.lifecycle_event_fences.remove(sandbox_id);
             return span_status.finish(Ok(false));
         };
@@ -2337,6 +2462,9 @@ impl PodmanComputeDriver {
         )
         .await;
         cleanup_tls_secrets(&self.client, &container::tls_secret_names(sandbox_id)).await;
+        if self.config.tls_enabled() {
+            retire_gateway_ca_secrets(&self.client, sandbox_id, None).await;
+        }
         self.lifecycle_event_fences.remove(sandbox_id);
 
         span_status.finish(Ok(container_existed))
@@ -2702,6 +2830,70 @@ mod tests {
     use std::fs;
     use std::path::{Path, PathBuf};
 
+    #[tokio::test]
+    async fn stopped_supervisor_detects_gateway_ca_change_independently_of_destination_trust() {
+        let ca = GatewayCa {
+            pem: b"new CA".to_vec(),
+            generation: format!(
+                "sha256:{:x}",
+                <sha2::Sha256 as Digest>::digest(b"new public CA")
+            ),
+        };
+        for (stored, expected) in [
+            (None, true),
+            (Some("old-ca"), true),
+            (Some(ca.generation.as_str()), false),
+        ] {
+            let mut labels = serde_json::json!({NETWORK_SUPERVISOR_TRUST_GENERATION_KEY: "none"});
+            if let Some(stored) = stored {
+                labels[gateway_ca::GENERATION_LABEL] = stored.into();
+            }
+            let response = serde_json::json!({"Id":"supervisor", "Name":"supervisor", "Config":{"Labels":labels}, "State":{"Status":"exited","Running":false}}).to_string();
+            let (socket, _, task) = spawn_podman_stub(
+                "gateway-ca-stale",
+                vec![StubResponse::new(StatusCode::OK, response)],
+            );
+            assert_eq!(
+                test_driver(socket)
+                    .supervisor_network_trust_stale("sandbox", Some(&ca))
+                    .await
+                    .unwrap(),
+                expected
+            );
+            task.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn retiring_ca_secrets_preserves_current_and_other_sandbox_material() {
+        let current = format!("openshell-tls-ca-sandbox-{}", "a".repeat(64));
+        let old = format!("openshell-tls-ca-sandbox-{}", "b".repeat(64));
+        let other = format!("openshell-tls-ca-sandbox-other-{}", "b".repeat(64));
+        let body = serde_json::json!([
+            {"Spec":{"Name":current}}, {"Spec":{"Name":old}}, {"Spec":{"Name":other}},
+            {"Spec":{"Name":"openshell-tls-ca-sandbox"}}, {"Spec":{"Name":"unrelated"}},
+        ])
+        .to_string();
+        let (socket, requests, task) = spawn_podman_stub(
+            "gateway-ca-retire",
+            vec![
+                StubResponse::new(StatusCode::OK, body),
+                StubResponse::new(StatusCode::NO_CONTENT, ""),
+                StubResponse::new(StatusCode::NO_CONTENT, ""),
+            ],
+        );
+        retire_gateway_ca_secrets(&PodmanClient::new(socket), "sandbox", Some(&current)).await;
+        task.await.unwrap();
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        assert!(requests.iter().any(|request| request.ends_with(&old)));
+        assert!(
+            !requests
+                .iter()
+                .any(|request| request.ends_with(&current) || request.ends_with(&other))
+        );
+    }
+
     fn launch_authentication() -> SandboxLaunchAuthentication {
         SandboxLaunchAuthentication {
             supervisor: SupervisorAuthBundle {
@@ -2844,6 +3036,38 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn runtime_refresh_compares_the_immutable_binary_mount() {
+        let (socket, requests, task) = spawn_podman_stub(
+            "runtime-source",
+            vec![
+                StubResponse::new(StatusCode::OK, "{}"),
+                image_response("sha256:new-runtime"),
+                StubResponse::new(StatusCode::OK, "{}"),
+                image_response("sha256:new-runtime"),
+            ],
+        );
+        let driver = test_driver(socket);
+        let (mut workload, _, _) = refresh_fixture("runtime-source");
+        workload.labels.insert(
+            "openshell.ai/runtime-binary-source".into(),
+            "/old/runtime".into(),
+        );
+        assert!(driver.workload_runtime_stale(&workload).await.unwrap());
+        let expected = openshell_core::driver_utils::supervisor_cache_path(
+            "podman-sandbox",
+            "sha256:new-runtime",
+        )
+        .unwrap();
+        workload.labels.insert(
+            "openshell.ai/runtime-binary-source".into(),
+            expected.to_string_lossy().into_owned(),
+        );
+        assert!(!driver.workload_runtime_stale(&workload).await.unwrap());
+        task.await.unwrap();
+        assert_eq!(requests.lock().unwrap().len(), 4);
+    }
+
     fn refresh_fixture(
         sandbox_id: &str,
     ) -> (
@@ -2875,6 +3099,242 @@ mod tests {
         (old_workload, durable, generation)
     }
 
+    #[tokio::test]
+    async fn gateway_ca_refresh_keeps_workload_and_reuses_immutable_secret_on_retry() {
+        for (replace_workload, retry, invoke_start, uncertain_rename) in [
+            (false, false, false, false),
+            (true, false, false, false),
+            (true, true, false, false),
+            (true, false, true, false),
+            (true, true, true, false),
+            (true, false, false, true),
+        ] {
+            for secret_status in [StatusCode::CREATED, StatusCode::CONFLICT] {
+                let (mut old, mut durable, generation) = refresh_fixture("ca-refresh");
+                durable.spec = plain_sandbox("ca-refresh", "ca-refresh").spec;
+                let ca = GatewayCa {
+                    pem: b"new public CA".to_vec(),
+                    generation: format!(
+                        "sha256:{:x}",
+                        <sha2::Sha256 as Digest>::digest(b"new public CA")
+                    ),
+                };
+                let name = ca.secret_name(&durable.id);
+                let mut responses = vec![
+                    StubResponse::new(StatusCode::OK, REFRESH_STOPPED_SUPERVISOR),
+                    StubResponse::new(StatusCode::NOT_FOUND, ""), // no legacy token
+                    StubResponse::new(StatusCode::NO_CONTENT, ""), // rename old supervisor
+                    StubResponse::new(StatusCode::OK, "{}"),      // runtime pull
+                    StubResponse::new(StatusCode::OK, "{}"),      // supervisor pull
+                    StubResponse::new(
+                        StatusCode::OK,
+                        r#"{"Id":"workload-ca-refresh","Name":"workload","State":{"Status":"exited","Running":false},"Config":{"Image":"sha256:pinned"}}"#,
+                    ),
+                    image_response("sha256:pinned"),
+                    created_response("identity-reader"),
+                    StubResponse::new(StatusCode::NOT_FOUND, ""),
+                    StubResponse::new(StatusCode::NOT_FOUND, ""),
+                    StubResponse::new(StatusCode::NOT_FOUND, ""),
+                    StubResponse::new(StatusCode::NO_CONTENT, ""),
+                    image_response("sha256:runtime"),
+                    image_response("sha256:supervisor"),
+                    StubResponse::new(StatusCode::OK, "{}"), // retained resolver
+                    image_response("sha256:runtime"),
+                    created_response("extractor"),
+                    sandbox_binary_archive_response(),
+                    StubResponse::new(StatusCode::NO_CONTENT, ""),
+                    StubResponse::new(secret_status, "{}"),
+                    StubResponse::new(
+                        StatusCode::OK,
+                        serde_json::json!({"Spec":{"Name":name},"SecretData":"new public CA"})
+                            .to_string(),
+                    ),
+                    fence_response(),
+                    StubResponse::new(StatusCode::OK, "")
+                        .with_archive_members(channel_archive_members()),
+                    StubResponse::new(StatusCode::OK, "").with_archive_members(&["."]),
+                    created_response("new-supervisor"),
+                    StubResponse::new(StatusCode::OK, ""),
+                    StubResponse::new(StatusCode::NO_CONTENT, ""),
+                    StubResponse::new(StatusCode::NO_CONTENT, ""),
+                    StubResponse::new(StatusCode::NO_CONTENT, ""), // retire stopped supervisor, volumes=false
+                    StubResponse::new(
+                        StatusCode::OK,
+                        serde_json::json!([
+                            {"Spec":{"Name":name}}, {"Spec":{"Name":"openshell-tls-ca-ca-refresh"}}
+                        ])
+                        .to_string(),
+                    ),
+                    StubResponse::new(StatusCode::NO_CONTENT, ""),
+                ];
+                let rollback =
+                    crate::runtime_refresh::rollback_name(&durable.id, generation.as_str());
+                if replace_workload {
+                    let old_name = if retry {
+                        rollback.as_str()
+                    } else {
+                        "old-workload"
+                    };
+                    if retry {
+                        old.names = vec![rollback.clone()];
+                    }
+                    let inspected = serde_json::json!({"Id":old.id,"Name":old_name,"State":{"Status":"exited","Running":false},"Config":{"WorkingDir":"/","Image":"sha256:pinned"},"Mounts":[{"Type":"volume","Name":container::volume_name(&durable.id),"Destination":"/sandbox"}]});
+                    responses.insert(2, StubResponse::new(StatusCode::OK, inspected.to_string()));
+                    if !retry {
+                        if uncertain_rename {
+                            responses.insert(
+                                3,
+                                StubResponse::new(
+                                    StatusCode::INTERNAL_SERVER_ERROR,
+                                    "uncertain rename",
+                                ),
+                            );
+                            responses.insert(4, StubResponse::new(StatusCode::OK, serde_json::json!({"Id":old.id,"Name":rollback,"State":{"Status":"exited","Running":false},"Config":{}}).to_string()));
+                        } else {
+                            responses.insert(3, StubResponse::new(StatusCode::NO_CONTENT, ""));
+                        }
+                    }
+                    let fence = responses
+                        .iter()
+                        .position(|response| response.body == fence_response().body)
+                        .unwrap();
+                    responses.insert(fence, created_response("new-workload"));
+                }
+                if invoke_start {
+                    let mut prefix = if retry {
+                        vec![StubResponse::new(StatusCode::OK, "[]"), StubResponse::new(StatusCode::OK, serde_json::json!({
+                            "Id":old.id,"Name":rollback,"State":{"Status":"exited","Running":false},
+                            "Config":{"Labels":{"openshell.ai/sandbox-id":durable.id}}
+                        }).to_string())]
+                    } else {
+                        vec![StubResponse::new(StatusCode::OK, serde_json::json!([{
+                            "Id":old.id,"Names":old.names,"State":"exited","Labels":old.labels
+                        }]).to_string()), StubResponse::new(StatusCode::OK, "{}"), image_response("sha256:new-runtime")]
+                    };
+                    prefix.extend(responses);
+                    responses = prefix;
+                }
+                let (socket, requests, task) = spawn_podman_stub("complete-ca-refresh", responses);
+                let mut driver = test_driver(socket);
+                let ca_file = tempfile::NamedTempFile::new().unwrap();
+                fs::write(ca_file.path(), &ca.pem).unwrap();
+                driver.config.guest_tls_ca = Some(ca_file.path().to_path_buf());
+                if invoke_start {
+                    driver
+                        .start_sandbox(
+                            &durable.id,
+                            generation.as_str(),
+                            &encoded_launch_authentication(),
+                            Some(&durable),
+                        )
+                        .await
+                        .unwrap();
+                } else {
+                    driver
+                        .replace_stopped_pair(
+                            &old,
+                            &durable,
+                            &generation,
+                            &encoded_launch_authentication(),
+                            Some(&ca),
+                            replace_workload,
+                        )
+                        .await
+                        .unwrap();
+                }
+                task.await.unwrap();
+                let requests = requests.lock().unwrap();
+                assert_eq!(
+                    requests
+                        .iter()
+                        .filter(
+                            |request| request.as_str() == "POST /v5.0.0/libpod/containers/create"
+                        )
+                        .count(),
+                    if replace_workload { 4 } else { 3 },
+                    "only expected runtime members may be created: {requests:?}"
+                );
+                assert!(!requests.iter().any(|request| request.starts_with("DELETE")
+                    && (request.contains("workload-ca-refresh") || request.contains("/volumes/"))));
+                assert!(
+                    !requests
+                        .iter()
+                        .any(|request| request.starts_with("DELETE") && request.contains(&name))
+                );
+                assert!(
+                    requests
+                        .iter()
+                        .any(|request| request.contains("volumes=false"))
+                );
+                let started = if replace_workload {
+                    "new-workload"
+                } else {
+                    "workload-ca-refresh"
+                };
+                assert!(
+                    requests
+                        .iter()
+                        .any(|request| request.contains(&format!("/containers/{started}/start")))
+                );
+                assert!(
+                    !requests
+                        .iter()
+                        .any(|request| request.contains("path=%2Fsandbox")),
+                    "retained workspace must not be initialized"
+                );
+                if replace_workload {
+                    let renames = requests
+                        .iter()
+                        .filter(|request| {
+                            request.contains("/containers/workload-ca-refresh/rename")
+                        })
+                        .count();
+                    assert_eq!(renames, usize::from(!retry));
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn custom_rootfs_refresh_rejects_before_rename_or_delete() {
+        let (old, durable, generation) = refresh_fixture("custom-workdir");
+        let (socket, requests, task) = spawn_podman_stub(
+            "custom-workdir",
+            vec![
+                StubResponse::new(StatusCode::OK, REFRESH_STOPPED_SUPERVISOR),
+                StubResponse::new(StatusCode::NOT_FOUND, ""),
+                StubResponse::new(
+                    StatusCode::OK,
+                    serde_json::json!({
+                        "Id":old.id, "Name":"old", "State":{"Status":"exited","Running":false},
+                        "Config":{"WorkingDir":"/project"}, "Mounts":[]
+                    })
+                    .to_string(),
+                ),
+            ],
+        );
+        let error = test_driver(socket)
+            .replace_stopped_pair(
+                &old,
+                &durable,
+                &generation,
+                &encoded_launch_authentication(),
+                None,
+                true,
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("custom rootfs"));
+        task.await.unwrap();
+        assert!(
+            requests
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|request| request.starts_with("GET "))
+        );
+    }
+
     const REFRESH_STOPPED_SUPERVISOR: &str = r#"{"Id":"sup-1","Name":"supervisor","State":{"Status":"exited","Running":false},"Config":{"Image":"sha256:supervisor-image"}}"#;
 
     #[tokio::test]
@@ -2895,7 +3355,7 @@ mod tests {
         let driver = test_driver(socket);
         let (old_workload, durable, generation) = refresh_fixture("prep-1");
         let result = driver
-            .replace_supervisor_for_network_trust(&old_workload, &durable, &generation, b"auth")
+            .replace_stopped_pair(&old_workload, &durable, &generation, b"auth", None, false)
             .await;
         assert!(
             result.is_err(),
@@ -2930,7 +3390,7 @@ mod tests {
         let driver = test_driver(socket);
         let (old_workload, durable, generation) = refresh_fixture("restore-1");
         let result = driver
-            .replace_supervisor_for_network_trust(&old_workload, &durable, &generation, b"auth")
+            .replace_stopped_pair(&old_workload, &durable, &generation, b"auth", None, false)
             .await;
         assert!(result.is_err(), "failed replacement must fail the refresh");
         handle.await.unwrap();
@@ -2985,7 +3445,7 @@ mod tests {
         let driver = test_driver(socket);
         let (old_workload, durable, generation) = refresh_fixture("orphan-1");
         let error = driver
-            .replace_supervisor_for_network_trust(&old_workload, &durable, &generation, b"auth")
+            .replace_stopped_pair(&old_workload, &durable, &generation, b"auth", None, false)
             .await
             .expect_err("restore failure must fail the refresh");
         handle.await.unwrap();

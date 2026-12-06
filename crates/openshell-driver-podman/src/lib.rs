@@ -5,9 +5,11 @@ pub(crate) mod client;
 pub mod config;
 pub(crate) mod container;
 pub mod driver;
+mod gateway_ca;
 pub mod grpc;
 mod isolation;
 pub mod otel_tracing;
+mod runtime_refresh;
 #[cfg(test)]
 pub(crate) mod test_utils;
 pub(crate) mod watcher;

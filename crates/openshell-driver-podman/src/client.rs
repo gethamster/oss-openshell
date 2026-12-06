@@ -169,6 +169,8 @@ pub struct PortBinding {
 #[serde(rename_all = "PascalCase")]
 pub struct ContainerConfig {
     #[serde(default)]
+    pub working_dir: String,
+    #[serde(default)]
     pub labels: HashMap<String, String>,
     #[serde(default)]
     pub user: String,
@@ -768,12 +770,22 @@ impl PodmanClient {
     ) -> Result<Vec<ContainerListEntry>, PodmanApiError> {
         let filters = serde_json::json!({"label": label_filters});
         let encoded = url_encode(&filters.to_string());
-        self.request_json(
-            hyper::Method::GET,
-            &format!("/libpod/containers/json?all=true&filters={encoded}"),
-            None,
-        )
-        .await
+        let entries: Vec<ContainerListEntry> = self
+            .request_json(
+                hyper::Method::GET,
+                &format!("/libpod/containers/json?all=true&filters={encoded}"),
+                None,
+            )
+            .await?;
+        Ok(entries
+            .into_iter()
+            .filter(|entry| {
+                !entry
+                    .names
+                    .iter()
+                    .any(|name| crate::runtime_refresh::is_rollback(name))
+            })
+            .collect())
     }
 
     // ── Volume operations ────────────────────────────────────────────────
@@ -957,6 +969,65 @@ impl PodmanClient {
         } else {
             Err(error_from_response(status.as_u16(), &bytes))
         }
+    }
+
+    /// Create or reuse exact immutable public material, including after a lost reply.
+    /// Unlike credential replacement, a conflict never removes an existing secret.
+    pub async fn ensure_public_secret(
+        &self,
+        name: &str,
+        value: &[u8],
+    ) -> Result<(), PodmanApiError> {
+        validate_name(name)?;
+        let result = self
+            .request_raw(
+                hyper::Method::POST,
+                &format!("/libpod/secrets/create?name={}", url_encode(name)),
+                "application/octet-stream",
+                Bytes::copy_from_slice(value),
+            )
+            .await;
+        if let Ok((status, bytes)) = &result
+            && !status.is_success()
+            && *status != hyper::StatusCode::CONFLICT
+        {
+            return Err(error_from_response(status.as_u16(), bytes));
+        }
+        let existing: Value = self
+            .request_json(
+                hyper::Method::GET,
+                &format!("/libpod/secrets/{name}/json?showsecret=true"),
+                None,
+            )
+            .await?;
+        if existing.pointer("/Spec/Name").and_then(Value::as_str) != Some(name)
+            || existing
+                .get("SecretData")
+                .and_then(Value::as_str)
+                .map(str::as_bytes)
+                != Some(value)
+        {
+            return Err(PodmanApiError::Conflict(
+                "public secret does not match its content-addressed name".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// List metadata names only; secret values are not requested.
+    pub async fn secret_names(&self) -> Result<Vec<String>, PodmanApiError> {
+        let values: Vec<Value> = self
+            .request_json(hyper::Method::GET, "/libpod/secrets/json", None)
+            .await?;
+        Ok(values
+            .iter()
+            .filter_map(|value| {
+                value
+                    .pointer("/Spec/Name")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .collect())
     }
 
     /// Remove a Podman secret by name. Idempotent (not-found is ignored).
@@ -1205,6 +1276,124 @@ fn url_encode(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn inventory_excludes_only_exact_workload_recovery_names() {
+        let backup = crate::runtime_refresh::rollback_name("id", "generation");
+        let entries = serde_json::json!([
+            {"Id":"backup","Names":[backup],"State":"exited","Labels":{}},
+            {"Id":"active","Names":["openshell-default--active"],"State":"running","Labels":{}},
+            {"Id":"ordinary","Names":["openshell-workload-rollback-user-data"],"State":"exited","Labels":{}}
+        ]);
+        let (socket, _, task) = spawn_podman_stub(
+            "recovery-inventory",
+            vec![StubResponse::new(StatusCode::OK, entries.to_string())],
+        );
+        let entries = PodmanClient::new(socket)
+            .list_containers(&[])
+            .await
+            .unwrap();
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| entry.id.as_str())
+                .collect::<Vec<_>>(),
+            ["active", "ordinary"]
+        );
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn immutable_public_secret_reuses_exact_value_without_deleting_on_conflict() {
+        use crate::test_utils::{StubResponse, spawn_podman_stub};
+        for status in [StatusCode::CREATED, StatusCode::CONFLICT] {
+            let (socket, requests, task) = spawn_podman_stub(
+                "public-secret-retry",
+                vec![
+                    StubResponse::new(status, "{}"),
+                    StubResponse::new(
+                        StatusCode::OK,
+                        r#"{"Spec":{"Name":"ca-version"},"SecretData":"public CA"}"#,
+                    ),
+                ],
+            );
+            PodmanClient::new(socket)
+                .ensure_public_secret("ca-version", b"public CA")
+                .await
+                .unwrap();
+            task.await.unwrap();
+            let requests = requests.lock().unwrap();
+            assert_eq!(requests.len(), 2);
+            assert!(
+                requests
+                    .iter()
+                    .all(|request| !request.starts_with("DELETE"))
+            );
+            assert!(requests[1].ends_with("/ca-version/json?showsecret=true"));
+        }
+    }
+
+    #[tokio::test]
+    async fn immutable_public_secret_rejects_changed_value_without_deleting_winner() {
+        use crate::test_utils::{StubResponse, spawn_podman_stub};
+        let (socket, requests, task) = spawn_podman_stub(
+            "public-secret-mismatch",
+            vec![
+                StubResponse::new(StatusCode::CONFLICT, "{}"),
+                StubResponse::new(
+                    StatusCode::OK,
+                    r#"{"Spec":{"Name":"ca-version"},"SecretData":"another CA"}"#,
+                ),
+            ],
+        );
+        let result = PodmanClient::new(socket)
+            .ensure_public_secret("ca-version", b"public CA")
+            .await;
+        assert!(result.is_err());
+        task.await.unwrap();
+        assert!(
+            requests
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|request| !request.starts_with("DELETE"))
+        );
+    }
+
+    #[tokio::test]
+    async fn immutable_public_secret_retry_reconciles_an_uncertain_create() {
+        use crate::test_utils::{StubResponse, spawn_podman_stub};
+        let (socket, requests, task) = spawn_podman_stub(
+            "public-secret-uncertain",
+            vec![
+                StubResponse::new(StatusCode::INTERNAL_SERVER_ERROR, "{}"),
+                StubResponse::new(StatusCode::CONFLICT, "{}"),
+                StubResponse::new(
+                    StatusCode::OK,
+                    r#"{"Spec":{"Name":"ca-version"},"SecretData":"public CA"}"#,
+                ),
+            ],
+        );
+        let client = PodmanClient::new(socket);
+        assert!(
+            client
+                .ensure_public_secret("ca-version", b"public CA")
+                .await
+                .is_err()
+        );
+        client
+            .ensure_public_secret("ca-version", b"public CA")
+            .await
+            .unwrap();
+        task.await.unwrap();
+        assert!(
+            requests
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|request| !request.starts_with("DELETE"))
+        );
+    }
+
     use super::*;
     use crate::test_utils::{StubResponse, spawn_podman_stub};
     use hyper::StatusCode;
