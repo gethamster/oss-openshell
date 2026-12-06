@@ -118,6 +118,20 @@ impl FromStr for ConfigDeliveryMode {
     }
 }
 
+/// Key type of a sandbox SSH host identity the gateway creates.
+///
+/// Supervisors load the host key the gateway issues. Published upstream
+/// supervisor images accept only Ed25519, so new identities stay Ed25519
+/// unless every supervisor the gateway launches accepts P-384. Existing
+/// identities keep their key type.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SshHostKeyAlgorithm {
+    #[default]
+    Ed25519,
+    P384,
+}
+
 /// Gateway posture when a sandbox rejects a candidate policy generation.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -471,6 +485,9 @@ pub struct Config {
 
     /// TTL for SSH session tokens, in seconds. 0 disables expiry.
     pub ssh_session_ttl_secs: u64,
+
+    /// Key type of newly created sandbox SSH host identities.
+    pub ssh_host_key_algorithm: SshHostKeyAlgorithm,
 
     /// Maximum concurrent SSH relays per sandbox. Must be at least 1.
     pub max_ssh_connections_per_sandbox: u32,
@@ -1379,6 +1396,7 @@ impl Config {
             credential_drivers: Vec::new(),
             default_credential_driver: None,
             ssh_session_ttl_secs: default_ssh_session_ttl_secs(),
+            ssh_host_key_algorithm: SshHostKeyAlgorithm::default(),
             max_ssh_connections_per_sandbox: DEFAULT_MAX_CONNECTIONS_PER_SANDBOX,
             max_service_connections_per_sandbox: DEFAULT_MAX_CONNECTIONS_PER_SANDBOX,
             image_preparation_timeout_seconds: 1800,
@@ -1518,6 +1536,13 @@ impl Config {
     #[must_use]
     pub const fn with_ssh_session_ttl_secs(mut self, secs: u64) -> Self {
         self.ssh_session_ttl_secs = secs;
+        self
+    }
+
+    /// Set the key type of newly created sandbox SSH host identities.
+    #[must_use]
+    pub const fn with_ssh_host_key_algorithm(mut self, algorithm: SshHostKeyAlgorithm) -> Self {
+        self.ssh_host_key_algorithm = algorithm;
         self
     }
 

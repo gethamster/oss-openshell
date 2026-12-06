@@ -78,6 +78,7 @@ async fn postgres_concurrent_sandbox_creates_with_ssh_identity_do_not_exhaust_lo
     let config = crate::Config::new(None);
     runtime.configure_ssh_identities(
         CredentialRuntime::from_config_with_store(&config, store.clone()).unwrap(),
+        Default::default(),
     );
     let authentication = SandboxLaunchAuthentication {
         supervisor: SupervisorAuthBundle {

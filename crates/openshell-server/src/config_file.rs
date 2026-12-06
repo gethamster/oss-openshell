@@ -159,6 +159,10 @@ pub struct GatewayFileSection {
     // ── Sandbox / SSH ────────────────────────────────────────────────────
     #[serde(default)]
     pub ssh_session_ttl_secs: Option<u64>,
+    /// Key type of newly created sandbox SSH host identities: `ed25519`
+    /// (default) or `p384`. Existing identities keep their key type.
+    #[serde(default)]
+    pub ssh_host_key_algorithm: Option<openshell_core::config::SshHostKeyAlgorithm>,
     /// Per-sandbox cap on concurrent SSH relays; omit to keep the default of 20.
     #[serde(default)]
     pub max_ssh_connections_per_sandbox: Option<u32>,
