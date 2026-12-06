@@ -71,11 +71,8 @@ pub struct CertgenArgs {
     #[arg(long, conflicts_with = "output_dir")]
     jwt_only: bool,
 
-    /// Key type of a newly generated sandbox-JWT signing key. Existing keys
-    /// are never replaced. Choose `p384` only when every sandbox runtime image
-    /// this gateway launches verifies P-384; published upstream runtime images
-    /// verify only Ed25519.
-    #[arg(long, value_enum, default_value_t = JwtKeyArg::Ed25519)]
+    /// Required P384 signing algorithm for a new sandbox JWT key.
+    #[arg(long, value_enum, default_value_t = JwtKeyArg::P384)]
     jwt_key_algorithm: JwtKeyArg,
 
     /// Extra Subject Alternative Name for the server certificate. Repeatable.
@@ -119,14 +116,12 @@ pub struct CertgenArgs {
 /// `--jwt-key-algorithm` values.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 enum JwtKeyArg {
-    Ed25519,
     P384,
 }
 
 impl From<JwtKeyArg> for JwtKeyAlgorithm {
     fn from(value: JwtKeyArg) -> Self {
         match value {
-            JwtKeyArg::Ed25519 => Self::Ed25519,
             JwtKeyArg::P384 => Self::P384,
         }
     }
@@ -1015,7 +1010,7 @@ mod tests {
     use std::path::Path;
 
     #[test]
-    fn new_sandbox_jwt_keys_default_to_ed25519_and_p384_is_explicit() {
+    fn new_sandbox_jwt_keys_require_p384() {
         use clap::Parser;
         #[derive(Parser)]
         struct Cli {
@@ -1028,7 +1023,17 @@ mod tests {
                 .chain(extra);
             JwtKeyAlgorithm::from(Cli::try_parse_from(argv).unwrap().args.jwt_key_algorithm)
         };
-        assert_eq!(parse(&[]), JwtKeyAlgorithm::Ed25519);
+        assert_eq!(parse(&[]), JwtKeyAlgorithm::P384);
+        assert!(
+            Cli::try_parse_from([
+                "generate-certs",
+                "--output-dir",
+                "pki",
+                "--jwt-key-algorithm",
+                "ed25519"
+            ])
+            .is_err()
+        );
         assert_eq!(
             parse(&["--jwt-key-algorithm", "p384"]),
             JwtKeyAlgorithm::P384

@@ -291,8 +291,12 @@ mod tests {
                 .expose_secret()
         );
         let key = PrivateKey::from_openssh(private.expose_secret()).unwrap();
-        // Published upstream supervisors load only Ed25519 host keys.
-        assert_eq!(key.algorithm(), Algorithm::Ed25519);
+        assert_eq!(
+            key.algorithm(),
+            Algorithm::Ecdsa {
+                curve: russh::keys::ssh_key::EcdsaCurve::NistP384,
+            }
+        );
         assert_eq!(
             sb.host_key_fingerprint,
             key.public_key().fingerprint(HashAlg::Sha256).to_string()
@@ -584,7 +588,7 @@ impl SshIdentityStore {
         }
     }
 
-    /// Create new identities with `algorithm` instead of the Ed25519 default.
+    /// Select the required P384 host-key algorithm.
     #[must_use]
     pub(crate) fn with_host_key_algorithm(mut self, algorithm: SshHostKeyAlgorithm) -> Self {
         self.host_key_algorithm = algorithm;
@@ -594,7 +598,6 @@ impl SshIdentityStore {
     /// A new private host key of the configured type, with its OpenSSH form.
     fn generate_host_key(&self) -> Result<(PrivateKey, String), Status> {
         let algorithm = match self.host_key_algorithm {
-            SshHostKeyAlgorithm::Ed25519 => Algorithm::Ed25519,
             SshHostKeyAlgorithm::P384 => Algorithm::Ecdsa {
                 curve: russh::keys::ssh_key::EcdsaCurve::NistP384,
             },

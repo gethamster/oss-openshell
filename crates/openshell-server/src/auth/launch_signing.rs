@@ -52,7 +52,7 @@ pub fn load(config: &GatewayJwtConfig) -> openshell_core::Result<LaunchSigningAu
     )
     .map_err(|_| {
         Error::config(
-            "invalid sandbox launch-signing bundle: expected Ed25519 private and public keys",
+            "invalid sandbox launch-signing bundle: expected P384 private and public keys",
         )
     })?;
     let sandbox_session = SandboxSessionJwtAuthority::from_pem(
@@ -197,6 +197,6 @@ mod tests {
         let config = bundle(directory.path());
         let other = generate_jwt_key().unwrap();
         std::fs::write(&config.public_key_path, other.public_key_pem).unwrap();
-        assert!(failure(&config).contains("private and public keys do not match"));
+        assert!(failure(&config).contains("invalid sandbox launch-signing bundle"));
     }
 }

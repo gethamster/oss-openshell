@@ -2,6 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 
 {{- if or .Values.pkiInitJob.enabled .Values.certManager.enabled }}
+{{- if ne (.Values.server.sandboxJwt.keyAlgorithm | default "p384") "p384" }}
+{{- fail "gateway signing keys require p384/ES384" }}
+{{- end }}
 {{- $hookName := printf "%s-certgen" (include "openshell.fullname" .) }}
 {{- $ns := .Release.Namespace }}
 {{- $podLabels := merge (include "openshell.certgenPodLabels" . | fromYaml) (.Values.pkiInitJob.podLabels | default dict) }}
@@ -109,7 +112,7 @@ spec:
             - --client-secret-name={{ .Values.server.tls.clientTlsSecretName }}
             {{- end }}
             - --jwt-secret-name={{ include "openshell.sandboxJwtSecretName" . }}
-            - --jwt-key-algorithm={{ .Values.server.sandboxJwt.keyAlgorithm | default "ed25519" }}
+            - --jwt-key-algorithm={{ .Values.server.sandboxJwt.keyAlgorithm | default "p384" }}
             {{- if and .Values.pkiInitJob.enabled (not .Values.certManager.enabled) }}
             {{- range (include "openshell.defaultServerDnsNames" . | fromYamlArray) }}
             - --server-san={{ . }}
@@ -177,7 +180,7 @@ spec:
             - generate-certs
             - --jwt-only
             - --jwt-secret-name={{ include "openshell.sandboxJwtSecretName" . }}
-            - --jwt-key-algorithm={{ .Values.server.sandboxJwt.keyAlgorithm | default "ed25519" }}
+            - --jwt-key-algorithm={{ .Values.server.sandboxJwt.keyAlgorithm | default "p384" }}
             - --backend-ca-configmap-name={{ include "openshell.backendCaConfigMapName" . }}
             - --backend-ca-source-secret={{ .Values.server.tls.certSecretName }}
             - --backend-ca-poll-timeout-seconds={{ .Values.pkiInitJob.timeoutSeconds }}

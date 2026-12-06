@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::jwt::{JwtKeyMaterial, generate_jwt_key, generate_p384_jwt_key};
+use crate::jwt::{JwtKeyMaterial, generate_p384_jwt_key};
 use miette::{IntoDiagnostic, Result, WrapErr};
 use rcgen::{
     BasicConstraints, CertificateParams, DnType, IsCa, KeyUsagePurpose, SanType, string::Ia5String,
@@ -44,15 +44,10 @@ pub const DEFAULT_SERVER_SANS: &[&str] = &[
     "::1",
 ];
 
-/// Key type of the sandbox JWT signing key a new installation generates.
-///
-/// Sandbox runtimes verify gateway-minted session tokens with the public key.
-/// Published upstream runtime images verify only Ed25519, so new installations
-/// keep Ed25519 unless every sandbox runtime they launch verifies P-384.
+/// Required signing algorithm of newly generated sandbox JWT keys.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum JwtKeyAlgorithm {
     #[default]
-    Ed25519,
     P384,
 }
 
@@ -140,7 +135,6 @@ pub fn generate_pki_with_jwt_algorithm(
         public_key_pem: jwt_public_key_pem,
         kid: jwt_key_id,
     } = match jwt_algorithm {
-        JwtKeyAlgorithm::Ed25519 => generate_jwt_key(),
         JwtKeyAlgorithm::P384 => generate_p384_jwt_key(),
     }
     .wrap_err("failed to generate JWT signing key")?;
@@ -203,7 +197,7 @@ mod tests {
     }
 
     #[test]
-    fn generate_pki_defaults_to_an_ed25519_jwt_key_and_p384_is_opt_in() {
+    fn generate_pki_requires_p384_jwt_keys() {
         use jsonwebtoken::Algorithm;
         let algorithm = |bundle: &PkiBundle| {
             openshell_crypto::jwt::signing_key_from_pem(
@@ -214,7 +208,7 @@ mod tests {
             .0
         };
         let default = generate_pki(&[]).expect("generate_pki failed");
-        assert_eq!(algorithm(&default), Algorithm::EdDSA);
+        assert_eq!(algorithm(&default), Algorithm::ES384);
         let p384 = generate_pki_with_jwt_algorithm(&[], JwtKeyAlgorithm::P384)
             .expect("generate_pki failed");
         assert_eq!(algorithm(&p384), Algorithm::ES384);

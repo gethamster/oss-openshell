@@ -118,17 +118,11 @@ impl FromStr for ConfigDeliveryMode {
     }
 }
 
-/// Key type of a sandbox SSH host identity the gateway creates.
-///
-/// Supervisors load the host key the gateway issues. Published upstream
-/// supervisor images accept only Ed25519, so new identities stay Ed25519
-/// unless every supervisor the gateway launches accepts P-384. Existing
-/// identities keep their key type.
+/// Required key type of a sandbox SSH host identity.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SshHostKeyAlgorithm {
     #[default]
-    Ed25519,
     P384,
 }
 
@@ -1308,14 +1302,14 @@ impl SupervisorIpv6EgressConfig {
 
 /// Gateway-minted sandbox JWT configuration.
 ///
-/// Points the gateway at the Ed25519 signing key (produced by `certgen`)
+/// Points the gateway at the P384 signing key (produced by `certgen`)
 /// and identifies the issuer string embedded in every minted token. The
 /// signing key never leaves the gateway process; the public key is loaded
 /// by the same gateway so it can validate its own tokens.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GatewayJwtConfig {
-    /// Path to the Ed25519 signing key (PKCS#8 PEM).
+    /// Path to the P384 signing key (PKCS#8 PEM).
     pub signing_key_path: PathBuf,
     /// Path to the matching public key (SPKI PEM).
     pub public_key_path: PathBuf,
