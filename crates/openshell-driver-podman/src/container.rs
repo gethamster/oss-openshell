@@ -1592,6 +1592,13 @@ pub struct IsolationSpecs {
 }
 
 impl IsolationSpecs {
+    pub(crate) fn record_gateway_ca_generation(&mut self, generation: &str) {
+        self.supervisor.labels.insert(
+            crate::gateway_ca::GENERATION_LABEL.into(),
+            generation.into(),
+        );
+    }
+
     pub(crate) fn record_resource_identities(
         &mut self,
         identities: &BTreeMap<String, Value>,

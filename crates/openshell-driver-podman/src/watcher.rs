@@ -232,6 +232,14 @@ async fn map_podman_event(
     client: &PodmanClient,
     lifecycle_event_fences: &LifecycleEventFences,
 ) -> Option<WatchSandboxesEvent> {
+    if event
+        .actor
+        .attributes
+        .get("name")
+        .is_some_and(|name| crate::runtime_refresh::is_rollback(name))
+    {
+        return None;
+    }
     let container_id = &event.actor.id;
     let sandbox_id = event
         .actor
@@ -278,6 +286,9 @@ async fn map_podman_event(
             // Inspect the container to get current state.
             match inspect_workload(client, container_id).await {
                 Ok(inspect) => {
+                    if crate::runtime_refresh::is_rollback(&inspect.name) {
+                        return None;
+                    }
                     if lifecycle_event_fences.matches_previous_exit(
                         event,
                         &sandbox_id,
@@ -361,6 +372,9 @@ pub async fn inspect_workload(
     id: &str,
 ) -> Result<ContainerInspect, PodmanApiError> {
     let mut workload = client.inspect_container(id).await?;
+    if crate::runtime_refresh::is_rollback(&workload.name) {
+        return Ok(workload);
+    }
     if workload
         .config
         .labels
@@ -620,6 +634,42 @@ fn condition_from_state(state: &ContainerState) -> DriverCondition {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn recovery_container_events_do_not_change_active_sandbox_state() {
+        let client = PodmanClient::new(crate::test_utils::unique_socket_path("recovery-events"));
+        let fences = LifecycleEventFences::default();
+        for action in ["create", "start", "stop", "die", "remove"] {
+            let mut event = podman_event(action, "id", 1);
+            event.actor.attributes.insert(
+                "name".into(),
+                crate::runtime_refresh::rollback_name("id", "generation"),
+            );
+            assert!(map_podman_event(&event, &client, &fences).await.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn delayed_stop_for_renamed_recovery_container_is_ignored() {
+        use crate::test_utils::{StubResponse, spawn_podman_stub};
+        let backup = crate::runtime_refresh::rollback_name("id", "generation");
+        let (socket, _, task) = spawn_podman_stub("renamed-recovery", vec![StubResponse::new(hyper::StatusCode::OK, serde_json::json!({
+            "Id":"old", "Name":backup, "State":{"Status":"exited","Running":false},
+            "Config":{"Labels":{"openshell.ai/sandbox-id":"id","openshell.ai/isolation-role":"sandbox"}}
+        }).to_string())]);
+        let client = PodmanClient::new(socket);
+        let fences = LifecycleEventFences::default();
+        assert!(
+            map_podman_event(
+                &podman_event_for_container("die", "id", "old", 1),
+                &client,
+                &fences
+            )
+            .await
+            .is_none()
+        );
+        task.await.unwrap();
+    }
 
     #[tokio::test]
     async fn missing_supervisor_stops_workload_during_reconciliation() {

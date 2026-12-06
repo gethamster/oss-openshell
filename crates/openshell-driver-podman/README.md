@@ -135,6 +135,19 @@ Delete keeps a channel, control, or workspace volume whose
 `openshell.ai/sandbox-id` label is missing or names another sandbox, and logs a
 warning.
 
+An authenticated start of a stopped sandbox also compares its supervisor's
+gateway CA generation. When the configured CA changes, the driver recreates
+only the supervisor with a content-addressed, exact-byte-checked CA secret.
+When the runtime image is unchanged, the workload container stays in place.
+The workspace volume and sandbox identity are preserved in either case.
+A failed or interrupted replacement retains the prior supervisor for retry;
+unused CA generations are retired only after the replacement succeeds.
+Running sandboxes retain their current trust until explicitly stopped and started.
+
+The SHA256 generation identifies public CA bytes; it is not an authentication
+proof. TLS verifies the certificate chain. The driver never overwrites a
+content-addressed secret on a name conflict.
+
 Only workload containers appear in sandbox list/watch results. Readiness uses
 the supervisor's private health socket; there is no shell, legacy marker, or
 TCP-listener shortcut. Watch reconciliation and supervisor exit/removal events
@@ -177,3 +190,20 @@ The gateway passes the `[openshell.drivers.podman]` table on stdin and gateway m
 `serve` resolves the Podman socket from `OPENSHELL_PODMAN_SOCKET`, `socket_path`, or discovery, and pings it before it binds. The ping gets 20 seconds, so the gateway, which waits 30 seconds for a driver to start, receives the report instead of killing the driver. It exits 69 when Podman is not reachable and 78 when the table is invalid. Until `Configure` succeeds, `ComputeDriver` calls return `UNAVAILABLE` and the driver creates no networks, volumes, or secrets. `preflight` validates the table without contacting Podman.
 
 The gateway port and name, trusted runtime images, and OTLP settings come from `Configure`. Trusted runtime images from the gateway's environment take precedence over the table, as they did when the driver ran in process. The gateway supplies `gateway_port` and the CA, so the table rejects `gateway_port`, `guest_tls_ca` and the admission keys (`allow_driver_config`, `resource_admission`), which the gateway delivers in `Configure`. `grpc_endpoint` remains an optional override, and an `https://` endpoint needs the gateway CA.
+
+A stopped `StartSandbox` with fresh launch authentication and the durable
+provisioning snapshot also reconciles the runtime binary. When its immutable
+image changes, the driver creates the workload from its original pinned image
+with the existing named workspace, channel, and control volumes. It does not
+initialize the workspace again. This path requires a managed `/sandbox` volume;
+custom rootfs workspaces fail closed.
+
+The original workload remains stopped under a deterministic
+`openshell-workload-rollback-<digest>` name. Its writable root filesystem is
+retained for operator recovery, and it is excluded from sandbox lists and
+watch events. Retries recognize the same backup rather than creating another.
+These are required recovery resources, not disposable containers; retire them
+only through an explicit data-preserving follow-up. The active replacement
+uses the image's original root filesystem, so operator changes outside mounted
+volumes remain available in the stopped backup rather than being copied into
+the new workload.
