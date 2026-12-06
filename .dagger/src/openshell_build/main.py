@@ -50,6 +50,9 @@ class OpenshellBuild:
         if platform == 'linux/arm64':
             arm_runtime = dag.container(platform=dagger.Platform(platform)).from_(UBUNTU)
             base = (base.with_directory('/arm64', arm_runtime.directory('/'))
+                    # The pinned Nix image has no NSS policy. Both host and ARM
+                    # execution use local hosts before the execution DNS server.
+                    .with_new_file('/etc/nsswitch.conf', contents='hosts: files dns\n')
                     .with_env_variable('CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER', 'qemu-aarch64 -L /arm64')
                     .with_env_variable('CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUNNER', 'qemu-aarch64 -L /arm64'))
         # Nix builds the development shell and its wrappers locally when the
