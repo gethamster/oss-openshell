@@ -20,8 +20,8 @@ let
         inherit (gnu) glibc;
       };
   cc = if isMusl then stdenv.cc else gnu.gcc;
-  # Mold crashes while linking build scripts under ARM64 user-mode emulation.
-  # GNU bfd retains the same target ABI and interpreter without that threaded path.
+  # Keep the selected ARM64 GNU linker and target ABI. Release compilers run
+  # natively: both Mold and bfd crashed when the host itself was ARM-emulated.
   linker = if stdenv.hostPlatform.isAarch64 then "bfd" else "mold";
   searchFlags =
     pkgs.lib.optionals (!isMusl) [

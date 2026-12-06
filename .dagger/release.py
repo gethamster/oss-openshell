@@ -9,6 +9,8 @@ import os
 from pathlib import Path
 import platform
 import re
+import shlex
+import struct
 import subprocess
 import sys
 import tarfile
@@ -21,11 +23,35 @@ def run(arguments):
 
 def target_pair():
     machine = {'arm64': 'aarch64', 'aarch64': 'aarch64', 'x86_64': 'x86_64'}.get(platform.machine())
+    requested = os.environ.get('OPENSHELL_BUILD_PLATFORM')
+    if requested:
+        targets = {'linux/amd64': 'x86_64', 'linux/arm64': 'aarch64'}
+        if platform.system() != 'Linux' or requested not in targets:
+            raise ValueError('Unsupported release target')
+        machine = targets[requested]
     if platform.system() == 'Darwin' and machine == 'aarch64':
         return 'aarch64-apple-darwin', 'aarch64-apple-darwin'
     if platform.system() == 'Linux' and machine:
         return machine + '-unknown-linux-musl', machine + '-unknown-linux-gnu'
     raise ValueError('Unsupported release worker')
+
+
+def binary_command(path, target):
+    runner = shlex.split(os.environ.get('CARGO_TARGET_' + target.upper().replace('-', '_') + '_RUNNER', ''))
+    host = {'arm64': 'aarch64', 'aarch64': 'aarch64', 'x86_64': 'x86_64'}.get(platform.machine())
+    if target.split('-')[0] != host and not runner:
+        raise ValueError('Cross-compiled binaries require an explicit target runner')
+    return [*runner, str(path.resolve())]
+
+
+def verify_elf(path, target):
+    if '-unknown-linux-' not in target:
+        return
+    with path.open('rb') as stream:
+        header = stream.read(20)
+    expected = {'aarch64': 183, 'x86_64': 62}[target.split('-')[0]]
+    if len(header) != 20 or header[:6] != b'\x7fELF\x02\x01' or struct.unpack_from('<H', header, 18)[0] != expected:
+        raise ValueError('Built ELF architecture differs from its selected target')
 
 
 def prepare():
@@ -67,6 +93,7 @@ def prepare():
 
 
 def test(gateway):
+    binary_command(Path('target-test'), gateway)  # Refuse an unconfigured cross execution.
     checked = subprocess.run(['cargo', 'test', '--locked', '--release', '--target', gateway,
                               '-p', 'openshell-server', '--lib', 'auth::oidc::federation::tests'],
                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=False)
@@ -101,7 +128,8 @@ def build(version, cli, gateway):
         run(['cargo', 'auditable', 'build', '--locked', '--release', '--target', target,
              '--package', package, '--bin', binary])
         path = Path(os.environ.get('CARGO_TARGET_DIR', 'target')) / target / 'release' / binary
-        reported = subprocess.check_output([str(path.resolve()), '--version'], text=True).strip()
+        verify_elf(path, target)
+        reported = subprocess.check_output([*binary_command(path, target), '--version'], text=True).strip()
         if not reported.startswith(binary + ' ' + version):
             raise ValueError('Built binary version differs from its selected input')
         sbom = subprocess.check_output(['syft', 'file:' + str(path), '-o', 'cyclonedx-json'],

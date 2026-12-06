@@ -9,9 +9,15 @@ gateway starts from its own directory. Linux releases also retain the static
 sandbox and GNU supervisor executables that verify and use its session credentials.
 
 Linux workers use the pinned Nix image and this repository's `flake.lock`, Rust
-toolchain, GNU sysroots and musl CLI targets. The release shell realizes only
-the current host platform’s CLI and gateway sysroots; the full development shell
-continues to expose every cross target. The native macOS ARM64 worker needs
+toolchain, GNU sysroots and musl CLI targets. Linux ARM64 releases cross-compile
+on native AMD64 using the `release-arm64` shell and the existing ARM GNU/musl
+toolchains. Cargo and Nextest execute their ARM tests through `qemu-aarch64`
+against the pinned ARM Ubuntu runtime root, and every packaged ELF must match
+its selected architecture and pass its version probe through that runner.
+Host build scripts and linkers run natively: both Mold and bfd crashed when
+the compiler host itself ran under ARM user-mode emulation. The regular release
+shell realizes only the host platform’s CLI and gateway sysroots; the full
+development shell continues to expose every cross target. The native macOS ARM64 worker needs
 Nix installed and uses `.dagger/native.json` with the same release shell. Each
 build keeps a Nix profile in its working directory so garbage collection retains
 the toolchain until that directory is retired. The

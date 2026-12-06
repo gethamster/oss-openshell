@@ -38,13 +38,20 @@ class OpenshellBuild:
         values = json.loads(variables)
         if set(values) != {'OPENSHELL_VERSION'}:
             raise ValueError('Select the exact OpenShell release version')
-        runtime = dag.container(platform=dagger.Platform(platform)).from_(UBUNTU)
+        # Compile on native AMD64. Both Mold and bfd crashed when the compiler's
+        # host build scripts were linked inside an emulated ARM64 container.
+        build_platform = 'linux/amd64'
+        runtime = dag.container(platform=dagger.Platform(build_platform)).from_(UBUNTU)
         # The locked GNU linker emits conventional Linux interpreter paths,
         # including for Cargo's host build scripts. Nix alone lacks those paths.
-        base = (dag.container(platform=dagger.Platform(platform)).from_(NIX)
-                .with_directory('/lib', runtime.directory('/lib')))
-        if platform == 'linux/amd64':
-            base = base.with_directory('/lib64', runtime.directory('/lib64'))
+        base = (dag.container(platform=dagger.Platform(build_platform)).from_(NIX)
+                .with_directory('/lib', runtime.directory('/lib'))
+                .with_directory('/lib64', runtime.directory('/lib64')))
+        if platform == 'linux/arm64':
+            arm_runtime = dag.container(platform=dagger.Platform(platform)).from_(UBUNTU)
+            base = (base.with_directory('/arm64', arm_runtime.directory('/'))
+                    .with_env_variable('CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER', 'qemu-aarch64 -L /arm64')
+                    .with_env_variable('CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUNNER', 'qemu-aarch64 -L /arm64'))
         # Nix builds the development shell and its wrappers locally when the
         # store cache does not hold them, and loads a syscall filter to do so.
         # A managed build worker does not let a guest install one ("unable to
@@ -52,7 +59,7 @@ class OpenshellBuild:
         # supplies the isolation boundary for the build environment.
         nix_config = 'experimental-features = nix-command flakes\nsandbox = false\nfilter-syscalls = false\n'
         toolchain = tomllib.loads(await source.file('rust-toolchain.toml').contents())['toolchain']['channel']
-        return (base.with_mounted_cache('/nix', dag.cache_volume('openshell-nix-' + platform),
+        return (base.with_mounted_cache('/nix', dag.cache_volume('openshell-nix-' + build_platform),
                                         source=base.directory('/nix'))
                 # The cache guard needs flock, which the Nix image lacks; Ubuntu's
                 # runs on the /lib copied above.
@@ -60,10 +67,12 @@ class OpenshellBuild:
                 .with_env_variable('PATH', '${PATH}:/usr/local/bin', expand=True)
                 .with_mounted_cache('/cargo', dag.cache_volume('openshell-cargo'))
                 .with_mounted_cache('/target', dag.cache_volume(
-                    f"openshell-target-{platform.replace('/', '-')}-{toolchain}-release"))
+                    f"openshell-target-{platform.replace('/', '-')}{'-from-amd64' if platform == 'linux/arm64' else ''}-{toolchain}-release"))
                 .with_env_variable('CARGO_HOME', '/cargo').with_env_variable('CARGO_TARGET_DIR', '/target')
                 .with_env_variable('CARGO_INCREMENTAL', '1')
                 .with_env_variable('OPENSHELL_VERSION', values['OPENSHELL_VERSION'])
+                .with_env_variable('OPENSHELL_BUILD_PLATFORM', platform)
+                .with_env_variable('OPENSHELL_RELEASE_SHELL', 'release-arm64' if platform == 'linux/arm64' else 'release')
                 .with_env_variable('NIX_CONFIG', nix_config)
                 .with_directory('/source', source, exclude=['.git', 'target', 'dist-native'])
                 .with_workdir('/source'))
@@ -73,9 +82,9 @@ class OpenshellBuild:
         """The release phase under the cache guard; each FRESH file must come from this run."""
         checks = [arg for path in fresh for arg in ('--fresh', path)]
         return ['sh', 'scripts/cache-guard.sh', '--lock', CACHE_LOCK, *CACHE_BOUNDS, *checks, '--',
-                'nix', 'develop', '.#release', '--profile', '.nix-release-profile',
-                '--no-write-lock-file', '--accept-flake-config',
-                '-c', 'uv', 'run', '--no-project', '--python', 'python3', 'python', '.dagger/release.py', phase]
+                'sh', '-c', 'exec nix develop ".#$OPENSHELL_RELEASE_SHELL" --profile .nix-release-profile '
+                '--no-write-lock-file --accept-flake-config -c uv run --no-project --python python3 python .dagger/release.py "$1"',
+                'release', phase]
 
     @function
     async def test(self, platform: str, source: Annotated[dagger.Directory, DefaultPath('/')], variables: str = '{}') -> str:
