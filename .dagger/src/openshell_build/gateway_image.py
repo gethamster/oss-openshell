@@ -19,6 +19,22 @@ def immutable_reference(destination, tag, reference):
     return destination + '@' + reference.rsplit('@', 1)[1]
 
 
+async def version_output(image, platform, kind, binary):
+    if platform != 'linux/arm64' or kind != 'sandbox':
+        return await image.with_exec([binary, '--version']).stdout()
+    # Foreign scratch images cannot rely on the engine injecting an emulator.
+    # Execute the exact scratch filesystem as its original UID through a native,
+    # static emulator. This probe is separate from the image we retain/publish.
+    emulator = (dag.container(platform=dagger.Platform('linux/amd64')).from_(TOOLS)
+                .with_exec(['sh', '-ec', 'apt-get update && apt-get install -y --no-install-recommends qemu-user-static && rm -rf /var/lib/apt/lists/*']))
+    runner = '/.openshell-version-qemu'
+    probe = (dag.container(platform=dagger.Platform('linux/amd64'))
+             .with_rootfs(image.rootfs())
+             .with_file(runner, emulator.file('/usr/bin/qemu-aarch64-static'), permissions=0o555, owner='0:0')
+             .with_user(await image.user()))
+    return await probe.with_exec([runner, binary, '--version']).stdout()
+
+
 async def build(source, platform, source_identity, artifact_inputs):
     if platform not in {'linux/amd64', 'linux/arm64'}:
         raise ValueError('The retained gateway image requires a supported Linux platform')
@@ -50,8 +66,9 @@ async def build(source, platform, source_identity, artifact_inputs):
         if base:
             image = (image.with_label('org.opencontainers.image.base.name', base.split('@')[0])
                      .with_label('org.opencontainers.image.base.digest', base.split('@')[1]))
-        if await image.user() != user or await image.entrypoint() != entrypoint or await image.default_args() != args:
-            raise ValueError('Runtime image changed its nonroot identity or entrypoint: ' + kind)
+        if (str(await image.platform()) != platform or await image.user() != user
+                or await image.entrypoint() != entrypoint or await image.default_args() != args):
+            raise ValueError('Runtime image changed its platform, nonroot identity or entrypoint: ' + kind)
         for row in receipt['binaries']:
             if row['name'] not in binaries:
                 continue
@@ -60,7 +77,7 @@ async def build(source, platform, source_identity, artifact_inputs):
             binary = directory + row['name']
             if row['interpreter']:
                 row['resolved_libraries'] = await image.with_exec([row['interpreter'], '--list', binary]).stdout()
-            reported = (await image.with_exec([binary, '--version']).stdout()).strip()
+            reported = (await version_output(image, platform, kind, binary)).strip()
             if reported != row['name'] + ' ' + receipt['version']:
                 raise ValueError('Retained binary version differs inside runtime image')
             row['reported_version'] = reported
