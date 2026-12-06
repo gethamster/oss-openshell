@@ -5,7 +5,7 @@
 //! for the private assignment stream.
 //!
 //! The token is minted and verified by the launch-signing
-//! [`super::sandbox_jwt::SandboxSessionJwtAuthority`] with the same Ed25519
+//! [`super::sandbox_jwt::SandboxSessionJwtAuthority`] with the same P384
 //! key, key ID, and gateway identity as the sandbox session tokens, under a
 //! distinct profile (`typ`, subject, claims), so no sandbox, extension, user,
 //! or peer credential is accepted on the stream and the supervisor token is

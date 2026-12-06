@@ -4962,7 +4962,8 @@ ssh_host_key_algorithm = "p384"
             file.openshell.gateway.ssh_host_key_algorithm,
             Some(SshHostKeyAlgorithm::P384)
         );
-        assert_eq!(SshHostKeyAlgorithm::default(), SshHostKeyAlgorithm::Ed25519);
+        assert_eq!(SshHostKeyAlgorithm::default(), SshHostKeyAlgorithm::P384);
+        assert!(serde_json::from_str::<SshHostKeyAlgorithm>("\"ed25519\"").is_err());
     }
 
     #[test]

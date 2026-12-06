@@ -95,14 +95,13 @@ pub fn parse_host_key(key: Option<&openshell_core::jwt::SecretSshHostKey>) -> Re
         .map_err(|_| miette::miette!("invalid sandbox SSH host key"))?;
     if !matches!(
         key.algorithm(),
-        Algorithm::Ed25519
-            | Algorithm::Ecdsa {
-                curve: russh::keys::ssh_key::EcdsaCurve::NistP384
-            }
+        Algorithm::Ecdsa {
+            curve: russh::keys::ssh_key::EcdsaCurve::NistP384
+        }
     ) || key.is_encrypted()
     {
         return Err(miette::miette!(
-            "sandbox SSH host key must be an unencrypted Ed25519 or P384 key"
+            "sandbox SSH host key must be an unencrypted P384 key"
         ));
     }
     Ok(key)
@@ -1724,10 +1723,9 @@ mod tests {
             let decoded = parse_host_key(Some(&secret));
             if matches!(
                 algorithm,
-                Algorithm::Ed25519
-                    | Algorithm::Ecdsa {
-                        curve: russh::keys::ssh_key::EcdsaCurve::NistP384
-                    }
+                Algorithm::Ecdsa {
+                    curve: russh::keys::ssh_key::EcdsaCurve::NistP384
+                }
             ) {
                 assert_eq!(key.public_key(), decoded.unwrap().public_key());
                 let encrypted = key.encrypt(&mut rand::rng(), "test-password").unwrap();

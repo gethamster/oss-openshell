@@ -36,7 +36,7 @@ tests:
         documentIndex: 3
       - contains:
           path: spec.template.spec.containers[0].args
-          content: "--jwt-key-algorithm=ed25519"
+          content: "--jwt-key-algorithm=p384"
         documentIndex: 3
 
   - it: renders a Restricted-compatible securityContext on the certgen container

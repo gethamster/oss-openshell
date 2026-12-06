@@ -96,7 +96,12 @@ async fn rotation_keeps_sandbox_identity_and_propagates_new_private_key() {
         .unwrap();
     let secret = next_launch.supervisor.ssh_host_private_key.unwrap();
     let key = PrivateKey::from_openssh(secret.expose_secret()).unwrap();
-    assert_eq!(key.algorithm(), Algorithm::Ed25519);
+    assert_eq!(
+        key.algorithm(),
+        Algorithm::Ecdsa {
+            curve: russh::keys::ssh_key::EcdsaCurve::NistP384
+        }
+    );
     assert_eq!(
         key.public_key().fingerprint(HashAlg::Sha256).to_string(),
         result.host_key_fingerprint

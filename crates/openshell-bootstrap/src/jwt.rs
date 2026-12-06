@@ -3,13 +3,9 @@
 
 //! Gateway-minted JWT signing-key generation.
 //!
-//! The gateway mints per-sandbox identity tokens (see PR 2 of the
-//! per-sandbox identity series, issue #1354) signed with an Ed25519 or
-//! P-384 keypair generated once at initialization and persisted alongside
-//! the existing PKI bundle. New installations use Ed25519 unless their
-//! sandbox runtimes verify P-384 (see `pki::JwtKeyAlgorithm`). The signing key never leaves the gateway; the
-//! public key plus a stable `kid` are consumed by the gateway's own
-//! validator and any future external verifiers.
+//! The gateway mints per-sandbox identity tokens with P384/ES384 keys generated
+//! at initialization. Private signing material stays on the gateway; runtimes
+//! receive its public verification key and stable key identifier.
 
 use miette::{IntoDiagnostic, Result, WrapErr};
 
@@ -20,7 +16,7 @@ use miette::{IntoDiagnostic, Result, WrapErr};
 /// any other replica). The `kid` is published in every minted JWT's
 /// header so the validator can pick the right key after a future rotation.
 pub struct JwtKeyMaterial {
-    /// PKCS#8 PEM-encoded Ed25519 or P-384 private key.
+    /// PKCS#8 PEM-encoded P384 private key.
     pub signing_key_pem: String,
     /// `SubjectPublicKeyInfo` PEM-encoded matching public key.
     pub public_key_pem: String,
@@ -31,17 +27,9 @@ pub struct JwtKeyMaterial {
     pub kid: String,
 }
 
-/// Generate an Ed25519 JWT signing key, which every sandbox runtime verifies.
-///
-/// Output PEM is in the formats `jsonwebtoken` consumes via
-/// `EncodingKey::from_ed_pem` (signing) and `DecodingKey::from_ed_pem`
-/// (validation), so the gateway can round-trip its own tokens with no
-/// further conversion.
+/// Generate a P384 JWT signing key.
 pub fn generate_jwt_key() -> Result<JwtKeyMaterial> {
-    let keypair = openshell_crypto::pki::generate_jwt_keypair()
-        .into_diagnostic()
-        .wrap_err("failed to generate Ed25519 JWT signing key")?;
-    key_material(keypair)
+    generate_p384_jwt_key()
 }
 
 /// Generate a P-384 signing key for installations whose sandbox runtimes verify it.

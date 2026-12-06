@@ -10,7 +10,7 @@
 //! typed credentials for supervisor middleware and gateway interceptors and
 //! publishes the corresponding JWKS metadata.
 //!
-//! Internal signers and readers bind EdDSA or ES384
+//! Internal signers require ES384. Readers bind the declared algorithm
 //! to each trusted public key to prevent algorithm-confusion attacks.
 
 use super::authenticator::{AuthFailureReason, AuthMechanism};
@@ -136,6 +136,11 @@ impl SandboxSessionJwtAuthority {
         gateway_id: &str,
         ttl: Option<Duration>,
     ) -> Result<Self, String> {
+        let (algorithm, _) = signing_key_from_pem(signing_key_pem, public_key_pem)
+            .map_err(|error| error.to_string())?;
+        if algorithm != Algorithm::ES384 {
+            return Err("sandbox session signing keys must use P384/ES384".to_owned());
+        }
         let clock = Arc::new(SystemJwtClock);
         let issuer = SessionJwtIssuer::from_pem(
             signing_key_pem,
@@ -422,6 +427,9 @@ impl ExtensionJwtIssuer {
 
         let (algorithm, encoding_key) = signing_key_from_pem(signing_key_pem, public_key_pem)
             .map_err(|_| "invalid extension signing key pair".to_string())?;
+        if algorithm != Algorithm::ES384 {
+            return Err("gateway extension signing keys must use P384/ES384".to_owned());
+        }
         let jwks = GatewayJwks::from_public_key_pem(public_key_pem, kid.clone())?;
         let identity = format!("openshell-gateway:{gateway_id}");
         Ok(Self {
@@ -589,6 +597,20 @@ fn now_secs() -> i64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn gateway_rejects_ed25519_session_signing_material() {
+        let key = openshell_crypto::pki::generate_jwt_keypair().unwrap();
+        let error = super::SandboxSessionJwtAuthority::from_pem(
+            key.serialize_pem().unwrap().as_bytes(),
+            key.public_key_pem().as_bytes(),
+            "legacy".to_owned(),
+            "gateway",
+            None,
+        )
+        .unwrap_err();
+        assert!(error.contains("must use P384/ES384"));
+    }
+
     use super::*;
     use jsonwebtoken::{DecodingKey, Validation, decode};
     use openshell_bootstrap::jwt::generate_jwt_key;
@@ -774,7 +796,7 @@ mod tests {
             Duration::from_mins(15),
         )
         .expect("issuer");
-        let decoding_key = DecodingKey::from_ed_pem(mat.public_key_pem.as_bytes()).unwrap();
+        let decoding_key = DecodingKey::from_ec_pem(mat.public_key_pem.as_bytes()).unwrap();
 
         let gateway = issuer
             .mint_extension_token(
@@ -784,7 +806,7 @@ mod tests {
                 Duration::from_mins(5),
             )
             .expect("gateway token");
-        let mut validation = Validation::new(Algorithm::EdDSA);
+        let mut validation = Validation::new(Algorithm::ES384);
         validation.set_issuer(&["openshell-gateway:gateway-a"]);
         validation.set_audience(&["urn:openshell:extension:middleware:scanner"]);
         validation.set_required_spec_claims(&["iss", "aud", "sub", "iat", "exp"]);
@@ -849,8 +871,8 @@ mod tests {
                 Duration::from_mins(1),
             )
             .expect("token");
-        let decoding_key = DecodingKey::from_ed_pem(mat.public_key_pem.as_bytes()).unwrap();
-        let mut validation = Validation::new(Algorithm::EdDSA);
+        let decoding_key = DecodingKey::from_ec_pem(mat.public_key_pem.as_bytes()).unwrap();
+        let mut validation = Validation::new(Algorithm::ES384);
         validation.set_issuer(&["openshell-gateway:gateway-a"]);
         validation.set_audience(&["service-b"]);
         assert!(decode::<ExtensionJwtClaims>(&minted.token, &decoding_key, &validation).is_err());
@@ -932,10 +954,10 @@ mod tests {
                 .len(),
             48
         );
-        let ed = generate_jwt_key().unwrap();
+        let ed = openshell_crypto::pki::generate_jwt_keypair().unwrap();
         assert!(
             ExtensionJwtIssuer::from_pem(
-                ed.signing_key_pem.as_bytes(),
+                ed.serialize_pem().unwrap().as_bytes(),
                 public.as_bytes(),
                 "new".into(),
                 "test",
@@ -945,7 +967,7 @@ mod tests {
         );
         assert!(
             SandboxSessionJwtAuthority::from_pem(
-                ed.signing_key_pem.as_bytes(),
+                ed.serialize_pem().unwrap().as_bytes(),
                 public.as_bytes(),
                 "new".into(),
                 "test",
@@ -962,7 +984,7 @@ mod tests {
     }
 
     #[test]
-    fn jwks_contains_public_ed25519_key_without_pem_material() {
+    fn jwks_contains_public_p384_key_without_pem_material() {
         let mat = generate_jwt_key().expect("jwt key");
         let issuer = ExtensionJwtIssuer::from_pem(
             mat.signing_key_pem.as_bytes(),
@@ -976,12 +998,18 @@ mod tests {
         assert_eq!(jwks.keys.len(), 1);
         let key = &jwks.keys[0];
         assert_eq!(key.kid, mat.kid);
-        assert_eq!(key.kty, "OKP");
-        assert_eq!(key.crv, "Ed25519");
-        assert_eq!(key.alg, "EdDSA");
+        assert_eq!(key.kty, "EC");
+        assert_eq!(key.crv, "P-384");
+        assert_eq!(key.alg, "ES384");
         assert_eq!(key.key_use, "sig");
-        assert_eq!(URL_SAFE_NO_PAD.decode(&key.x).unwrap().len(), 32);
-        assert!(key.y.is_none());
+        assert_eq!(URL_SAFE_NO_PAD.decode(&key.x).unwrap().len(), 48);
+        assert_eq!(
+            URL_SAFE_NO_PAD
+                .decode(key.y.as_ref().unwrap())
+                .unwrap()
+                .len(),
+            48
+        );
 
         let json = serde_json::to_string(jwks).expect("JSON");
         assert!(!json.contains("BEGIN PUBLIC KEY"));

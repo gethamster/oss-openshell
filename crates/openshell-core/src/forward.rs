@@ -1519,7 +1519,7 @@ mod tests {
             options
                 .iter()
                 .any(|option| option.starts_with("KexAlgorithms=")
-                    && option.ends_with("ecdh-sha2-nistp384"))
+                    && option.contains("ecdh-sha2-nistp384"))
         );
         for option in ["ControlMaster=no", "ControlPath=none", "ControlPersist=no"] {
             assert!(options.contains(&option), "missing {option}");

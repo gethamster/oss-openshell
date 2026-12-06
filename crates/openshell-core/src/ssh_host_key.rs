@@ -32,7 +32,7 @@ const UNVERIFIED: &str = "unverified";
 /// Existing Ed25519 identities remain readable during explicit P384 rotation.
 const HOST_KEY_ALGORITHM: &str = "ssh-ed25519";
 const P384_HOST_KEY_ALGORITHM: &str = "ecdsa-sha2-nistp384";
-const HOST_KEY_ALGORITHMS: &str = "ssh-ed25519,ecdsa-sha2-nistp384";
+const HOST_KEY_ALGORITHMS: &str = "ecdsa-sha2-nistp384";
 const PIN_HEADER: &str =
     "# Managed by OpenShell. Rewritten from the gateway-published fingerprint; do not edit.\n";
 const ED25519_KEY_LEN: usize = 32;
@@ -731,10 +731,10 @@ mod tests {
             .unwrap()
             .replace(P384_HOST_KEY_ALGORITHM, HOST_KEY_ALGORITHM);
         assert_eq!(pin.key_blob(confused.as_bytes()), None);
-        assert!(pin.ssh_options().contains(&(
-            "HostKeyAlgorithms",
-            "ssh-ed25519,ecdsa-sha2-nistp384".into()
-        )));
+        assert!(
+            pin.ssh_options()
+                .contains(&("HostKeyAlgorithms", "ecdsa-sha2-nistp384".into()))
+        );
     }
 
     #[test]

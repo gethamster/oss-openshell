@@ -712,10 +712,8 @@ server:
     # -- Name of the Opaque Secret holding the signing key material. Empty
     # falls back to the chart fullname with "-jwt-keys" appended.
     signingSecretName: ""
-    # -- Key type of a newly generated signing key: ed25519 or p384. Existing
-    # keys are kept. Use p384 only when the sandbox runtime image verifies it;
-    # published upstream runtime images verify only Ed25519.
-    keyAlgorithm: ed25519
+    # -- Required P384/ES384 algorithm for new gateway signing keys.
+    keyAlgorithm: p384
     # -- Stable gateway identity embedded in iss/aud of every minted token.
     # Defaults to the release name so HA replicas share identity.
     gatewayId: ""

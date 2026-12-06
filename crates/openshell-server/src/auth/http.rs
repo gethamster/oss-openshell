@@ -850,9 +850,9 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         let key = &issuer.jwks().keys[0];
         assert_eq!(key.kid, material.kid);
-        assert_eq!(key.kty, "OKP");
-        assert_eq!(key.crv, "Ed25519");
-        assert_eq!(key.alg, "EdDSA");
+        assert_eq!(key.kty, "EC");
+        assert_eq!(key.crv, "P-384");
+        assert_eq!(key.alg, "ES384");
         assert_eq!(key.key_use, "sig");
     }
 
@@ -896,7 +896,7 @@ mod tests {
         );
         assert_eq!(
             document["id_token_signing_alg_values_supported"][0],
-            "EdDSA"
+            "ES384"
         );
     }
 
