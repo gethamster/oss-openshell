@@ -10,14 +10,17 @@ import subprocess
 import sys
 import tarfile
 
-NATIVE_PROJECT = 'oss-openshell-linux-amd64'
+PLATFORMS = {
+    'linux/amd64': ('oss-openshell-linux-amd64', 'x86_64', 'amd64', 'Advanced Micro Devices X86-64', '/lib64/ld-linux-x86-64.so.2'),
+    'linux/arm64': ('oss-openshell-linux-arm64', 'aarch64', 'arm64', 'AArch64', '/lib/ld-linux-aarch64.so.1'),
+}
 NATIVE_REPOSITORY = '100c77cc-3a7d-4d99-bd39-42675672906c'
 BINARIES = {'openshell-gateway': 'gnu', 'openshell-driver-docker': 'gnu', 'openshell-driver-podman': 'gnu',
             'openshell-supervisor': 'gnu', 'openshell-sandbox': 'musl'}
 
 
-def archive_name(binary):
-    return binary + '-x86_64-unknown-linux-' + BINARIES[binary] + '.tar.gz'
+def archive_name(binary, platform="linux/amd64"):
+    return binary + "-" + PLATFORMS[platform][1] + "-unknown-linux-" + BINARIES[binary] + ".tar.gz"
 
 
 def digest(path):
@@ -32,14 +35,16 @@ def validate_receipt(value):
     """Validate the receipt authenticated by the controller's frozen artifact input."""
     build, result = value['build'], value['result']
     source, configuration = build['source'], build['configuration']
+    platform = configuration['platform']
+    if platform not in PLATFORMS:
+        raise ValueError('Unsupported retained runtime platform')
     variables = configuration['variables']
     version = variables.get('OPENSHELL_VERSION', '')
     if (not re.fullmatch('[a-f0-9]{64}', build['id']) or build['state'] != 'succeeded'
             or not re.fullmatch('[a-f0-9]{40}', source['commit_sha'])
-            or source['project_id'] != NATIVE_PROJECT
+            or source['project_id'] != PLATFORMS[platform][0]
             or source['repository_id'] != NATIVE_REPOSITORY
             or configuration['repository_id'] != NATIVE_REPOSITORY
-            or configuration['platform'] != 'linux/amd64'
             or set(variables) != {'OPENSHELL_VERSION'}
             or not re.fullmatch(r'0\.1\.(?:0|[1-9][0-9]*)-system\.[1-9][0-9]*', version)
             or result['outcome']['status'] != 'succeeded'):
@@ -47,7 +52,7 @@ def validate_receipt(value):
     artifacts = result['outcome']['artifacts']
     archives = {}
     for binary in BINARIES:
-        name = archive_name(binary)
+        name = archive_name(binary, platform)
         rows = [row for row in artifacts if row['name'] == name]
         if len(rows) != 1:
             raise ValueError('Native archive receipt must contain one entry: ' + name)
@@ -58,7 +63,7 @@ def validate_receipt(value):
             raise ValueError('Invalid native archive binding: ' + name)
         archives[binary] = (row['sha256'], row['size'])
     return {'binary_source': source['commit_sha'], 'native_build_id': build['id'],
-            'version': version, 'archives': archives}
+            'version': version, 'platform': platform, 'archives': archives}
 
 
 def extract(archive, binary, destination):
@@ -78,18 +83,18 @@ def extract(archive, binary, destination):
             target.chmod(0o755 if member.name.startswith('bin/') else 0o644)
 
 
-def elf_details(binary, static=False):
+def elf_details(binary, static=False, platform="linux/amd64"):
     header = subprocess.check_output(['readelf', '-h', str(binary)], text=True)
     program = subprocess.check_output(['readelf', '-l', str(binary)], text=True)
     dynamic = subprocess.check_output(['readelf', '-d', str(binary)], text=True)
-    if 'ELF64' not in header or 'Advanced Micro Devices X86-64' not in header:
-        raise ValueError('Native archive is not Linux AMD64 ELF64')
+    if 'ELF64' not in header or PLATFORMS[platform][3] not in header:
+        raise ValueError('Native archive architecture differs from the selected platform')
     if static:
         if 'INTERP' in program or '(NEEDED)' in dynamic:
             raise ValueError('Sandbox executable must be statically linked')
         return {'interpreter': None, 'needed': []}
     match = re.search(r'Requesting program interpreter: ([^\]]+)', program)
-    if not match or match[1] != '/lib64/ld-linux-x86-64.so.2':
+    if not match or match[1] != PLATFORMS[platform][4]:
         raise ValueError('Native archive has an unexpected GNU interpreter')
     needed = re.findall(r'\(NEEDED\).*?\[([^\]]+)\]', dynamic)
     if not needed or 'libc.so.6' not in needed:
@@ -97,7 +102,7 @@ def elf_details(binary, static=False):
     return {'interpreter': match[1], 'needed': needed}
 
 
-def stage(inputs, source, output, identity):
+def stage(inputs, source, output, identity, expected_platform=None):
     wrapper = json.loads(identity)['commit_sha']
     if not re.fullmatch('[a-f0-9]{40}', wrapper):
         raise ValueError('Managed wrapper source identity is required')
@@ -105,7 +110,10 @@ def stage(inputs, source, output, identity):
         raise ValueError('Exactly one frozen binaries input is required')
     retained = inputs / 'binaries'
     pins = validate_receipt(json.loads((retained / 'receipt.json').read_text()))
-    expected_names = {archive_name(binary) for binary in BINARIES}
+    platform = pins['platform']
+    if expected_platform is not None and platform != expected_platform:
+        raise ValueError('Native archives differ from the wrapper execution platform')
+    expected_names = {archive_name(binary, platform) for binary in BINARIES}
     if {path.name for path in (retained / 'artifacts').iterdir()} != expected_names:
         raise ValueError('Frozen binaries input must contain the gateway and verifier runtime archives')
     dockerfile = source / 'deploy/docker/Dockerfile.gateway'
@@ -113,7 +121,7 @@ def stage(inputs, source, output, identity):
     if not base or not re.fullmatch(r'gcr.io/distroless/cc-debian13:nonroot@sha256:[a-f0-9]{64}', base[1]):
         raise ValueError('Gateway base must retain the pinned Distroless Debian 13 image')
     context = output / 'context'
-    staged = context / 'deploy/docker/.build/prebuilt-binaries/amd64'
+    staged = context / ('deploy/docker/.build/prebuilt-binaries/' + PLATFORMS[platform][2])
     staged.mkdir(parents=True)
     shutil.copyfile(dockerfile, context / 'deploy/docker/Dockerfile.gateway')
     for kind in ('supervisor', 'sandbox'):
@@ -126,14 +134,14 @@ def stage(inputs, source, output, identity):
         raise ValueError('Sandbox image must remain scratch-based')
     records = []
     for binary, (sha256, size) in pins['archives'].items():
-        name = archive_name(binary)
+        name = archive_name(binary, platform)
         archive = retained / 'artifacts' / name
         if archive.is_symlink() or not archive.is_file() or archive.stat().st_size != size or digest(archive) != sha256:
             raise ValueError('Native archive bytes differ: ' + name)
         unpacked = output / binary
         extract(archive, binary, unpacked)
         executable = unpacked / 'bin' / binary
-        details = elf_details(executable, static=binary == 'openshell-sandbox')
+        details = elf_details(executable, static=binary == 'openshell-sandbox', platform=platform)
         shutil.copyfile(executable, staged / binary)
         (staged / binary).chmod(0o755)
         for license_name in ('LICENSE', 'LICENSE-UPSTREAM'):
@@ -146,10 +154,10 @@ def stage(inputs, source, output, identity):
                         'archive_size': size, 'binary_sha256': digest(executable), **details})
     receipt = {'schema_version': 1, 'wrapper_source': wrapper, 'binary_source': pins['binary_source'],
                'native_build_id': pins['native_build_id'], 'version': pins['version'],
-               'native_receipt_sha256': digest(retained / 'receipt.json'), 'platform': 'linux/amd64',
+               'native_receipt_sha256': digest(retained / 'receipt.json'), 'platform': platform,
                'base_image': base[1], 'supervisor_base_image': bases[0], 'binaries': records}
     (output / 'gateway-image-inputs.json').write_text(json.dumps(receipt, sort_keys=True) + '\n')
 
 
 if __name__ == '__main__':
-    stage(Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4])
+    stage(Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4], sys.argv[5] if len(sys.argv) > 5 else None)

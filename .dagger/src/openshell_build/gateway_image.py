@@ -20,14 +20,14 @@ def immutable_reference(destination, tag, reference):
 
 
 async def build(source, platform, source_identity, artifact_inputs):
-    if platform != 'linux/amd64':
-        raise ValueError('The retained gateway image requires Linux AMD64')
+    if platform not in {'linux/amd64', 'linux/arm64'}:
+        raise ValueError('The retained gateway image requires a supported Linux platform')
     tools = (dag.container(platform=dagger.Platform(platform)).from_(TOOLS)
              .with_exec(['sh', '-ec', 'apt-get update && apt-get install -y --no-install-recommends python3 binutils && rm -rf /var/lib/apt/lists/*']))
     prepared = (tools.with_directory('/inputs', artifact_inputs)
                 .with_directory('/source', source, exclude=['.git', 'target', 'dist-native'])
                 .with_exec(['python3', '/source/.dagger/gateway_image.py', '/inputs', '/source',
-                            '/output', source_identity]))
+                            '/output', source_identity, platform]))
     receipt = json.loads(await prepared.file('/output/gateway-image-inputs.json').contents())
     output = dag.directory()
     images = []
@@ -40,7 +40,7 @@ async def build(source, platform, source_identity, artifact_inputs):
     for kind, user, entrypoint, args, binaries, base in specs:
         image = prepared.directory('/output/context').docker_build(
             dockerfile='deploy/docker/Dockerfile.' + kind, platform=dagger.Platform(platform),
-            build_args=[dagger.BuildArg(name='TARGETARCH', value='amd64')])
+            build_args=[dagger.BuildArg(name='TARGETARCH', value=platform.split('/')[1])])
         image = (image.with_label('org.opencontainers.image.revision', receipt['wrapper_source'])
                  .with_label('org.opencontainers.image.version', receipt['version'])
                  .with_label(PREFIX + 'wrapper-source', receipt['wrapper_source'])
@@ -78,13 +78,13 @@ async def publish(platform, artifacts, execution, registry_token, secret_version
     values, identity, versions = json.loads(variables), json.loads(execution), json.loads(secret_versions)
     destination = values.get('REGISTRY_IMAGE', '')
     commit, build_id = identity['source']['commit_sha'], identity.get('build_id', '')
-    if (platform != 'linux/amd64' or set(values) != {'REGISTRY_IMAGE'} or set(versions) != {'REGISTRY_TOKEN'}
+    if (platform not in {'linux/amd64', 'linux/arm64'} or set(values) != {'REGISTRY_IMAGE'} or set(versions) != {'REGISTRY_TOKEN'}
             or not re.fullmatch(r'[a-z0-9-]+-docker\.pkg\.dev/[a-z][a-z0-9-]+/[a-z0-9._-]+/openshell-gateway', destination)
             or not re.fullmatch('[a-f0-9]{40}', commit) or not re.fullmatch('[a-f0-9]{64}', build_id)
             or not any(row['name'] == ARCHIVE for row in identity['artifacts'])):
         raise ValueError('Invalid retained gateway image publication binding')
     receipt = json.loads(await artifacts.file(RECEIPT).contents())
-    if receipt['wrapper_source'] != commit:
+    if receipt['wrapper_source'] != commit or receipt['platform'] != platform:
         raise ValueError('Retained runtime wrapper source differs')
     entries = receipt.get('images', [])
     if {item['component'] for item in entries} != {'openshell-gateway', 'openshell-supervisor', 'openshell-sandbox'} or len(entries) != 3:
@@ -104,7 +104,7 @@ async def publish(platform, artifacts, execution, registry_token, secret_version
                 or labels.get(PREFIX + 'native-receipt-sha256') != receipt['native_receipt_sha256']):
             raise ValueError('Retained image labels differ from wrapper and binary provenance')
         target = destination.rsplit('/', 1)[0] + '/' + item['component']
-        tag = commit + '-amd64-' + build_id
+        tag = commit + '-' + platform.split('/')[1] + '-' + build_id
         reference = await image.with_registry_auth(target.split('/', 1)[0], 'oauth2accesstoken', registry_token).publish(target + ':' + tag)
         references[item['component']] = immutable_reference(target, tag, reference)
     return json.dumps({'image': references['openshell-gateway'], 'images': references,

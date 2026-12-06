@@ -18,7 +18,7 @@ spec.loader.exec_module(recipe)
 
 def receipt():
     return {'build': {'id': 'a' * 64, 'state': 'succeeded',
-                      'source': {'commit_sha': 'b' * 40, 'project_id': recipe.NATIVE_PROJECT,
+                      'source': {'commit_sha': 'b' * 40, 'project_id': recipe.PLATFORMS['linux/amd64'][0],
                                  'repository_id': recipe.NATIVE_REPOSITORY},
                       'configuration': {'platform': 'linux/amd64',
                                         'repository_id': recipe.NATIVE_REPOSITORY,
@@ -56,6 +56,24 @@ class InputTests(unittest.TestCase):
             mutate(changed)
             with self.assertRaises(ValueError):
                 recipe.validate_receipt(changed)
+
+    def test_arm64_receipt_requires_matching_project_and_archive_architecture(self):
+        native = receipt()
+        native['build']['source']['project_id'] = 'oss-openshell-linux-arm64'
+        native['build']['configuration']['platform'] = 'linux/arm64'
+        for item in native['result']['outcome']['artifacts']:
+            item['name'] = item['name'].replace('x86_64', 'aarch64')
+        self.assertEqual(recipe.validate_receipt(native)['platform'], 'linux/arm64')
+        native['result']['outcome']['artifacts'][0]['name'] = native['result']['outcome']['artifacts'][0]['name'].replace('aarch64', 'x86_64')
+        with self.assertRaises(ValueError):
+            recipe.validate_receipt(native)
+
+    def test_elf_machine_and_interpreter_must_match_selected_architecture(self):
+        outputs = ['ELF64 AArch64', 'Requesting program interpreter: /lib/ld-linux-aarch64.so.1', '(NEEDED) [libc.so.6]']
+        with patch.object(recipe.subprocess, 'check_output', side_effect=outputs):
+            self.assertEqual(recipe.elf_details(Path('binary'), platform='linux/arm64')['interpreter'], '/lib/ld-linux-aarch64.so.1')
+        with patch.object(recipe.subprocess, 'check_output', side_effect=outputs), self.assertRaises(ValueError):
+            recipe.elf_details(Path('binary'), platform='linux/amd64')
 
     def test_next_release_uses_frozen_receipt_without_recipe_change_and_rejects_changed_bytes(self):
         with tempfile.TemporaryDirectory() as temporary:
