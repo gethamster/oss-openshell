@@ -94,6 +94,13 @@ def prepare():
 
 def test(gateway):
     binary_command(Path('target-test'), gateway)  # Refuse an unconfigured cross execution.
+    if os.environ.get('OPENSHELL_BUILD_PLATFORM') == 'linux/arm64':
+        getent = binary_command(Path('/arm64/usr/bin/getent'), gateway)
+        for lookup, address in [('ahostsv4', '127.0.0.1'), ('hosts', '::1')]:
+            resolved = subprocess.check_output([*getent, lookup, 'localhost'], text=True)
+            if address not in [line.split()[0] for line in resolved.splitlines()]:
+                raise ValueError('ARM runtime cannot resolve localhost: ' + address)
+        print('ARM runtime resolver: localhost IPv4 and IPv6 passed', flush=True)
     checked = subprocess.run(['cargo', 'test', '--locked', '--release', '--target', gateway,
                               '-p', 'openshell-server', '--lib', 'auth::oidc::federation::tests'],
                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=False)

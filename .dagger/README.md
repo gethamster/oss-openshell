@@ -14,6 +14,8 @@ on native AMD64 using the `release-arm64` shell and the existing ARM GNU/musl
 toolchains. Cargo and Nextest execute their ARM tests through `qemu-aarch64`
 against the pinned ARM Ubuntu runtime root, and every packaged ELF must match
 its selected architecture and pass its version probe through that runner.
+The ARM root receives the execution network's hosts, resolver and NSS files;
+an ARM resolver probe verifies IPv4 and IPv6 localhost before the tests run.
 Host build scripts and linkers run natively: both Mold and bfd crashed when
 the compiler host itself ran under ARM user-mode emulation. The regular release
 shell realizes only the host platform’s CLI and gateway sysroots; the full

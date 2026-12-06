@@ -82,7 +82,10 @@ class OpenshellBuild:
         """The release phase under the cache guard; each FRESH file must come from this run."""
         checks = [arg for path in fresh for arg in ('--fresh', path)]
         return ['sh', 'scripts/cache-guard.sh', '--lock', CACHE_LOCK, *CACHE_BOUNDS, *checks, '--',
-                'sh', '-c', 'exec nix develop ".#$OPENSHELL_RELEASE_SHELL" --profile .nix-release-profile '
+                'sh', '-ec', 'if [ "$OPENSHELL_BUILD_PLATFORM" = linux/arm64 ]; then '
+                'for name in hosts resolv.conf nsswitch.conf; do '
+                'cp -L --remove-destination "/etc/$name" "/arm64/etc/$name"; done; fi; '
+                'exec nix develop ".#$OPENSHELL_RELEASE_SHELL" --profile .nix-release-profile '
                 '--no-write-lock-file --accept-flake-config -c uv run --no-project --python python3 python .dagger/release.py "$1"',
                 'release', phase]
 
