@@ -889,6 +889,10 @@ openshell sandbox create --from registry.example.com/your-org/claude-agent:lates
 
 ## SSH Config
 
+OpenShell SSH sessions prefer ML-KEM hybrid key exchange and retain P384 as the
+classical fallback. The CLI requires the installed `ssh` client to support
+`ecdh-sha2-nistp384` and enables the hybrid only when that client supports it.
+
 Each sandbox has its own SSH host key. The key stays the same when the
 supervisor or container restarts, a pod is rescheduled, or the sandbox is
 stopped and started. Deleting the sandbox removes its key. Creating another

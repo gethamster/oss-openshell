@@ -558,6 +558,7 @@ mod openssh {
         let this_test = shell_escape(&this_test.to_string_lossy()).replace('%', "%%");
         let openshell = shell_escape(env!("CARGO_BIN_EXE_openshell")).replace('%', "%%");
         let arguments = sandbox_ssh_args(proxy.command(), "ERROR")
+            .unwrap()
             .into_iter()
             .map(|argument| argument.replace(&this_test, &openshell));
         let mut ssh = tokio::process::Command::new("ssh");

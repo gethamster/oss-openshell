@@ -980,14 +980,16 @@ impl SandboxProxyCommand {
 /// Every sandbox is addressed as the host `sandbox`, so a user's `ControlMaster`
 /// or `ControlPath` would reuse one sandbox's connection for another. Command
 /// line options beat `ssh_config`, so connection sharing is turned off here.
-pub fn sandbox_ssh_args(proxy: &SandboxProxyCommand, log_level: &str) -> Vec<String> {
+pub fn sandbox_ssh_args(proxy: &SandboxProxyCommand, log_level: &str) -> Result<Vec<String>> {
+    let kex = sandbox_ssh_kex_option()?;
     let host_key_options = proxy
         .host_key
         .ssh_options()
         .into_iter()
         .map(|(key, value)| format!("{key}={value}"));
-    [
+    Ok([
         format!("ProxyCommand={}", proxy.command),
+        kex,
         format!("LogLevel={log_level}"),
         "ControlMaster=no".to_string(),
         "ControlPath=none".to_string(),
@@ -996,7 +998,38 @@ pub fn sandbox_ssh_args(proxy: &SandboxProxyCommand, log_level: &str) -> Vec<Str
     .into_iter()
     .chain(host_key_options)
     .flat_map(|option| ["-o".to_string(), option])
-    .collect()
+    .collect())
+}
+
+/// Query the installed client so unsupported hybrid names are never sent to ssh.
+fn sandbox_ssh_kex_option() -> Result<String> {
+    let output = Command::new("ssh")
+        .args(["-Q", "kex"])
+        .output()
+        .into_diagnostic()?;
+    if !output.status.success() {
+        return Err(miette::miette!(
+            "cannot inspect installed SSH key exchange support"
+        ));
+    }
+    let supported = std::str::from_utf8(&output.stdout).into_diagnostic()?;
+    sandbox_ssh_kex_from_supported(supported)
+}
+
+fn sandbox_ssh_kex_from_supported(supported: &str) -> Result<String> {
+    const ALLOWED: &[&str] = &["mlkem768x25519-sha256", "ecdh-sha2-nistp384"];
+    let available: std::collections::HashSet<_> = supported.lines().collect();
+    if !available.contains("ecdh-sha2-nistp384") {
+        return Err(miette::miette!(
+            "installed SSH client must support ecdh-sha2-nistp384"
+        ));
+    }
+    let selected: Vec<_> = ALLOWED
+        .iter()
+        .copied()
+        .filter(|name| available.contains(name))
+        .collect();
+    Ok(format!("KexAlgorithms={}", selected.join(",")))
 }
 
 /// Error returned when an SSH session field fails validation.
@@ -1438,10 +1471,28 @@ mod tests {
     }
 
     #[test]
+    fn sandbox_ssh_kex_prefers_supported_hybrid_and_requires_p384() {
+        assert_eq!(
+            sandbox_ssh_kex_from_supported(
+                "curve25519-sha256\necdh-sha2-nistp256\necdh-sha2-nistp384\nmlkem768x25519-sha256\n"
+            )
+            .unwrap(),
+            "KexAlgorithms=mlkem768x25519-sha256,ecdh-sha2-nistp384"
+        );
+        assert_eq!(
+            sandbox_ssh_kex_from_supported("ecdh-sha2-nistp384\ncurve25519-sha256\n").unwrap(),
+            "KexAlgorithms=ecdh-sha2-nistp384"
+        );
+        assert!(
+            sandbox_ssh_kex_from_supported("mlkem768x25519-sha256\ncurve25519-sha256\n").is_err()
+        );
+    }
+
+    #[test]
     fn sandbox_ssh_args_disable_connection_sharing() {
         let dir = tempfile::tempdir().unwrap();
         let proxy = sandbox_proxy("openshell", &dir.path().join("pin"));
-        let args = sandbox_ssh_args(&proxy, "DEBUG");
+        let args = sandbox_ssh_args(&proxy, "DEBUG").unwrap();
         let options: Vec<&str> = args
             .chunks(2)
             .map(|pair| {
@@ -1451,6 +1502,12 @@ mod tests {
             .collect();
         assert!(options[0].starts_with("ProxyCommand=openshell ssh-proxy "));
         assert!(options.contains(&"LogLevel=DEBUG"));
+        assert!(
+            options
+                .iter()
+                .any(|option| option.starts_with("KexAlgorithms=")
+                    && option.ends_with("ecdh-sha2-nistp384"))
+        );
         for option in ["ControlMaster=no", "ControlPath=none", "ControlPersist=no"] {
             assert!(options.contains(&option), "missing {option}");
         }
@@ -1840,7 +1897,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let proxy = sandbox_proxy("/path/openshell", &dir.path().join("pin"));
         let mut argv = vec!["/usr/bin/ssh".to_string()];
-        argv.extend(sandbox_ssh_args(&proxy, "ERROR"));
+        argv.extend(sandbox_ssh_args(&proxy, "ERROR").unwrap());
         argv.extend(["-N", "-L", "80:127.0.0.1:80", "sandbox"].map(str::to_string));
         let line = argv.join(" ");
 

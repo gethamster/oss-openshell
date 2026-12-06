@@ -1035,7 +1035,7 @@ async fn run_sandbox_ssh(
     };
     let mut command = std::process::Command::new("ssh");
     command
-        .args(sandbox_ssh_args(proxy.command(), "ERROR"))
+        .args(sandbox_ssh_args(proxy.command(), "ERROR")?)
         .arg("-tt")
         .arg("-o")
         .arg("RequestTTY=force")
@@ -1536,9 +1536,16 @@ async fn start_port_forwards(
         let port_val = spec.port;
         let bind_addr = spec.bind_addr.clone();
 
+        let ssh_args = match sandbox_ssh_args(proxy.command(), "ERROR") {
+            Ok(args) => args,
+            Err(error) => {
+                warnings.push(format!("SSH key exchange: {error}"));
+                break;
+            }
+        };
         let mut command = std::process::Command::new("ssh");
         command
-            .args(sandbox_ssh_args(proxy.command(), "ERROR"))
+            .args(ssh_args)
             .arg("-o")
             .arg("ConnectTimeout=15")
             .arg("-N")

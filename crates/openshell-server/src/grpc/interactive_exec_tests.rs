@@ -150,9 +150,16 @@ impl Drop for Fixture {
 
 impl Fixture {
     async fn new() -> Self {
+        Self::with_kex(None).await
+    }
+
+    async fn with_kex(kex: Option<russh::kex::Name>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let mut config = russh::server::Config::default();
+        if let Some(kex) = kex {
+            config.preferred.kex = std::borrow::Cow::Owned(vec![kex]);
+        }
         config
             .keys
             .push(russh::keys::ssh_key::private::Ed25519Keypair::from_seed(&rand::random()).into());
@@ -181,6 +188,44 @@ impl Fixture {
             eof,
             release_output,
             server,
+        }
+    }
+}
+
+#[tokio::test]
+async fn configured_gateway_ssh_client_negotiates_strong_kex_and_rejects_weak_only_peers() {
+    for (kex, accepted) in [
+        (russh::kex::MLKEM768X25519_SHA256, true),
+        (russh::kex::ECDH_SHA2_NISTP384, true),
+        (russh::kex::CURVE25519, false),
+        (russh::kex::ECDH_SHA2_NISTP256, false),
+    ] {
+        let fixture = Fixture::with_kex(Some(kex)).await;
+        let stream =
+            openshell_core::net::connect_tcp_nodelay_best_effort(("127.0.0.1", fixture.port))
+                .await
+                .unwrap();
+        let handler = SandboxSshClientHandler {
+            remote_sshid: Arc::new(std::sync::Mutex::new(None)),
+        };
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            russh::client::connect_stream(Arc::new(exec_ssh_client_config()), stream, handler),
+        )
+        .await
+        .expect("SSH negotiation must finish");
+        if accepted {
+            let mut client = result.expect("strong exchange must succeed");
+            assert!(matches!(
+                client.authenticate_none("sandbox").await.unwrap(),
+                AuthResult::Success
+            ));
+            client
+                .disconnect(russh::Disconnect::ByApplication, "done", "")
+                .await
+                .unwrap();
+        } else {
+            assert!(result.is_err(), "weak-only exchange must fail");
         }
     }
 }

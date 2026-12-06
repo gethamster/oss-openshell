@@ -3833,6 +3833,15 @@ fn supervisor_supports_no_login_shell(remote_sshid: &[u8]) -> bool {
 /// russh client config for exec relays.
 fn exec_ssh_client_config() -> russh::client::Config {
     russh::client::Config {
+        preferred: russh::Preferred {
+            kex: std::borrow::Cow::Borrowed(&[
+                russh::kex::MLKEM768X25519_SHA256,
+                russh::kex::ECDH_SHA2_NISTP384,
+                russh::kex::EXTENSION_SUPPORT_AS_CLIENT,
+                russh::kex::EXTENSION_OPENSSH_STRICT_KEX_AS_CLIENT,
+            ]),
+            ..Default::default()
+        },
         keepalive_interval: Some(EXEC_KEEPALIVE_INTERVAL),
         keepalive_max: EXEC_KEEPALIVE_MAX,
         ..Default::default()
@@ -4538,6 +4547,21 @@ async fn run_exec_with_russh(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn exec_ssh_key_exchange_offers_hybrid_and_p384() {
+        let config = exec_ssh_client_config();
+        assert_eq!(config.preferred.kex[0], russh::kex::MLKEM768X25519_SHA256);
+        assert_eq!(config.preferred.kex[1], russh::kex::ECDH_SHA2_NISTP384);
+        assert!(!config.preferred.kex.contains(&russh::kex::CURVE25519));
+        assert!(
+            !config
+                .preferred
+                .kex
+                .contains(&russh::kex::ECDH_SHA2_NISTP256)
+        );
+        assert_eq!(config.preferred.kex.len(), 4);
+    }
+
     use super::*;
     use crate::auth::audit::test_support::{
         assert_authentication_failure, assert_boundary_finding, assert_logon, assert_origin,
