@@ -29,7 +29,7 @@ use crate::ssh_handoff::HostKeyHandoff;
 pub const REQUIRE_HOST_KEY_ENV: &str = "OPENSHELL_SSH_REQUIRE_HOST_KEY";
 const FINGERPRINT_PREFIX: &str = "SHA256:";
 const UNVERIFIED: &str = "unverified";
-/// The gateway still issues Ed25519; readers also accept provisioned P384 keys.
+/// Existing Ed25519 identities remain readable during explicit P384 rotation.
 const HOST_KEY_ALGORITHM: &str = "ssh-ed25519";
 const P384_HOST_KEY_ALGORITHM: &str = "ecdsa-sha2-nistp384";
 const HOST_KEY_ALGORITHMS: &str = "ssh-ed25519,ecdsa-sha2-nistp384";

@@ -2588,6 +2588,43 @@ impl ComputeRuntime {
             .await
     }
 
+    pub(crate) async fn rotate_sandbox_ssh_host_key(
+        &self,
+        sandbox: &Sandbox,
+        expected_version: u64,
+        expected_fingerprint: &str,
+    ) -> Result<openshell_core::proto::RotateSandboxSshHostKeyResponse, Status> {
+        let lifecycle = self.lifecycle_gates.lock_for(sandbox.object_id()).await;
+        let _mutation = self.lock_sandbox_for_lifecycle(&lifecycle).await;
+        let current = self
+            .store
+            .get_message::<Sandbox>(sandbox.object_id())
+            .await
+            .map_err(|_| Status::unavailable("load sandbox for SSH key rotation failed"))?
+            .ok_or_else(|| Status::not_found("sandbox was deleted"))?;
+        if sandbox_resource_version(&current) != expected_version
+            || current.host_key_fingerprint != expected_fingerprint
+        {
+            return Err(Status::aborted(
+                "sandbox SSH identity changed; inspect it before retrying",
+            ));
+        }
+        if current.phase() != SandboxPhase::Stopped as i32 {
+            return Err(Status::failed_precondition(
+                "stop the sandbox before rotating its SSH host key",
+            ));
+        }
+        provisioning_operation::ensure_operation_settled(&current)?;
+        self.ensure_no_pending_image_update(&current).await?;
+        self.ssh_identities
+            .get()
+            .ok_or_else(|| {
+                Status::failed_precondition("sandbox SSH identity storage is unavailable")
+            })?
+            .rotate(current.object_id(), expected_version, expected_fingerprint)
+            .await
+    }
+
     /// Whether the configured compute driver retains sandbox memory state
     /// across `SuspendSandbox` and a resuming `StartSandbox`.
     #[must_use]

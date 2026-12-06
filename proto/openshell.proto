@@ -206,6 +206,17 @@ service OpenShell {
     };
   }
 
+  // Replace a stopped sandbox's SSH host key without replacing its runtime or disks.
+  rpc RotateSandboxSshHostKey(RotateSandboxSshHostKeyRequest)
+      returns (RotateSandboxSshHostKeyResponse) {
+    option (openshell.options.v1.authorization) = {
+      auth_mode: "bearer"
+      scope: "sandbox:write"
+      audit: "update"
+      workspace_role: "admin"
+    };
+  }
+
   // Freeze a ready sandbox and retain its memory state for a later resume.
   // Requires a compute driver and isolation backend that support state
   // retention.
@@ -1204,9 +1215,9 @@ message Sandbox {
   SandboxSpec spec = 2;
   // Latest user-facing observed status derived by the gateway.
   SandboxStatus status = 3;
-  // Read-only SSH host identity in OpenSSH SHA256:<base64> form. Stable for
-  // this sandbox's lifetime, including runtime restarts. Empty on legacy
-  // runtimes that do not provide a gateway-managed SSH identity.
+  // Read-only SSH host identity in OpenSSH SHA256:<base64> form. Stable across
+  // runtime restarts; only explicit stopped-sandbox key rotation changes it.
+  // Empty on legacy runtimes without a gateway-managed SSH identity.
   string host_key_fingerprint = 6;
   // Read-only provenance for sandboxes created from a reusable workload template.
   SandboxWorkloadTemplateProvenance created_from_workload_template = 20;
@@ -1705,6 +1716,23 @@ message StartSandboxRequest {
   string request_id = 3;
 }
 
+message RotateSandboxSshHostKeyRequest {
+  openshell.datamodel.v1.WorkspaceSelector workspace_scope = 1;
+  string name = 2;
+  // Both expected values are required and bind rotation to the inspected sandbox.
+  uint64 expected_resource_version = 3;
+  string expected_host_key_fingerprint = 4;
+  // Optional nonzero UUID for durable at-most-once admission and response replay.
+  string request_id = 5;
+}
+
+message RotateSandboxSshHostKeyResponse {
+  string host_key_fingerprint = 1;
+  uint64 resource_version = 2;
+  // False means cleanup will be retried before the next sandbox start.
+  bool previous_key_retired = 3;
+}
+
 // Suspend sandbox request.
 message SuspendSandboxRequest {
   // Workspace scope. Only a named workspace selection is accepted.
@@ -2021,7 +2049,8 @@ message CreateSshSessionResponse {
   string gateway_scheme = 5;
 
   // Expected sandbox SSH host identity in OpenSSH SHA256:<base64> form.
-  // Stable for the sandbox's lifetime. Empty only for legacy runtimes.
+  // Stable across restarts; explicit stopped-sandbox rotation changes it.
+  // Empty only for legacy runtimes.
   string host_key_fingerprint = 7;
 
   // Absolute expiry. Absence means no expiry.

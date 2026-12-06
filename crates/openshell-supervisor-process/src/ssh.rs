@@ -108,6 +108,18 @@ pub fn parse_host_key(key: Option<&openshell_core::jwt::SecretSshHostKey>) -> Re
     Ok(key)
 }
 
+fn ssh_algorithms() -> russh::Preferred {
+    russh::Preferred {
+        kex: Cow::Borrowed(&[
+            russh::kex::MLKEM768X25519_SHA256,
+            russh::kex::ECDH_SHA2_NISTP384,
+            russh::kex::EXTENSION_SUPPORT_AS_SERVER,
+            russh::kex::EXTENSION_OPENSSH_STRICT_KEX_AS_SERVER,
+        ]),
+        ..Default::default()
+    }
+}
+
 fn ssh_server_init(
     listen_path: &Path,
     ca_file_paths: &Option<(PathBuf, PathBuf)>,
@@ -116,6 +128,7 @@ fn ssh_server_init(
 ) -> Result<SshServerInit> {
     let mut config = russh::server::Config {
         server_id: russh::SshId::Standard(Cow::Owned(format!("SSH-2.0-OpenShell_{VERSION}"))),
+        preferred: ssh_algorithms(),
         auth_rejection_time: Duration::from_secs(1),
         // Peer replies keep idle attachments alive without relying on shell I/O.
         keepalive_interval: Some(SSH_KEEPALIVE_INTERVAL),
@@ -1633,6 +1646,16 @@ fn direct_tcpip_target(
     reason = "Test documentation references protocol and API identifiers."
 )]
 mod tests {
+    #[test]
+    fn server_ssh_key_exchange_offers_hybrid_and_p384() {
+        let preferred = ssh_algorithms();
+        assert_eq!(preferred.kex[0], russh::kex::MLKEM768X25519_SHA256);
+        assert_eq!(preferred.kex[1], russh::kex::ECDH_SHA2_NISTP384);
+        assert!(!preferred.kex.contains(&russh::kex::CURVE25519));
+        assert!(!preferred.kex.contains(&russh::kex::ECDH_SHA2_NISTP256));
+        assert_eq!(preferred.kex.len(), 4);
+    }
+
     use super::*;
 
     #[test]
@@ -1718,6 +1741,77 @@ mod tests {
             } else {
                 assert!(decoded.is_err());
             }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn configured_ssh_server_negotiates_strong_kex_and_rejects_weak_only_peers() {
+        for (kex, accepted) in [
+            (russh::kex::MLKEM768X25519_SHA256, true),
+            (russh::kex::ECDH_SHA2_NISTP384, true),
+            (russh::kex::CURVE25519, false),
+            (russh::kex::ECDH_SHA2_NISTP256, false),
+        ] {
+            let key = PrivateKey::random(
+                &mut rand::rng(),
+                Algorithm::Ecdsa {
+                    curve: russh::keys::ssh_key::EcdsaCurve::NistP384,
+                },
+            )
+            .unwrap();
+            let fingerprint = key
+                .public_key()
+                .fingerprint(russh::keys::HashAlg::Sha256)
+                .to_string();
+            let temp = tempfile::tempdir().unwrap();
+            let socket = temp.path().join("ssh.sock");
+            let (_listener, config, _) = ssh_server_init(&socket, &None, false, key).unwrap();
+            let handler = SshHandler::new(
+                rpc_test::loopback(Arc::new(TestLoopbackConnector)),
+                rpc_test::exec(Arc::new(RejectingExec)),
+                None,
+                Arc::new(ssh_server_endpoint(&socket)),
+            );
+            let (server_stream, client_stream) = tokio::io::duplex(64 * 1024);
+            let server = tokio::spawn(async move {
+                if let Ok(session) = russh::server::run_stream(config, server_stream, handler).await
+                {
+                    let _ = session.await;
+                }
+            });
+            let config = russh::client::Config {
+                preferred: russh::Preferred {
+                    kex: Cow::Owned(vec![kex]),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let result = tokio::time::timeout(
+                Duration::from_secs(5),
+                russh::client::connect_stream(
+                    Arc::new(config),
+                    client_stream,
+                    PinnedServerKey(fingerprint),
+                ),
+            )
+            .await
+            .expect("SSH negotiation must finish");
+            if accepted {
+                let mut client = result.expect("strong exchange must succeed");
+                assert!(matches!(
+                    client.authenticate_none("sandbox").await.unwrap(),
+                    russh::client::AuthResult::Success
+                ));
+                client
+                    .disconnect(russh::Disconnect::ByApplication, "done", "")
+                    .await
+                    .unwrap();
+            } else {
+                assert!(result.is_err(), "weak-only exchange must fail");
+            }
+            server.abort();
+            let _ = server.await;
         }
     }
 

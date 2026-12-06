@@ -161,7 +161,7 @@ async fn ssh_session_config(
     })
 }
 
-fn ssh_base_command(proxy_command: &SandboxProxyCommand) -> Command {
+fn ssh_base_command(proxy_command: &SandboxProxyCommand) -> Result<Command> {
     // An explicit environment override wins over the CLI verbosity default.
     let ssh_log_level = std::env::var("OPENSHELL_SSH_LOG_LEVEL").unwrap_or_else(|_| {
         DEFAULT_SSH_LOG_LEVEL
@@ -175,7 +175,7 @@ fn ssh_base_command(proxy_command: &SandboxProxyCommand) -> Command {
     // Nested ProxyCommand processes inherit the effective verbosity too.
     command.env("OPENSHELL_SSH_LOG_LEVEL", &ssh_log_level);
     command
-        .args(sandbox_ssh_args(proxy_command, &ssh_log_level))
+        .args(sandbox_ssh_args(proxy_command, &ssh_log_level)?)
         // Detect a dead relay within ~45s. The relay rides on a TCP connection
         // that the client has no way to observe silently dropping (gateway
         // restart, supervisor restart, cluster failover), so fall back to
@@ -184,7 +184,7 @@ fn ssh_base_command(proxy_command: &SandboxProxyCommand) -> Command {
         .arg("ServerAliveInterval=15")
         .arg("-o")
         .arg("ServerAliveCountMax=3");
-    command
+    Ok(command)
 }
 
 async fn wait_for_ssh(command: Command) -> Result<i32> {
@@ -213,8 +213,8 @@ async fn wait_for_ssh(command: Command) -> Result<i32> {
     Ok(process_exit_code(child.wait().await.into_diagnostic()?))
 }
 
-fn main_attach_command(proxy: &PreparedProxy, main_terminal: bool) -> Command {
-    let mut command = ssh_base_command(proxy.command());
+fn main_attach_command(proxy: &PreparedProxy, main_terminal: bool) -> Result<Command> {
+    let mut command = ssh_base_command(proxy.command())?;
     if main_terminal {
         command.arg("-tt").arg("-o").arg("RequestTTY=force");
     } else {
@@ -229,7 +229,7 @@ fn main_attach_command(proxy: &PreparedProxy, main_terminal: bool) -> Command {
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
-    command
+    Ok(command)
 }
 
 fn process_exit_code(status: ExitStatus) -> i32 {
@@ -543,7 +543,7 @@ async fn sandbox_connect_supervised(
             Ok(Err(error)) => return Err(error),
         };
 
-        let command = main_attach_command(&proxy, main_terminal);
+        let command = main_attach_command(&proxy, main_terminal)?;
         let ((exit_code, elapsed), revocation_wait) = proxy
             .run_with_admission(async {
                 let started = Instant::now();
@@ -635,7 +635,7 @@ pub(crate) async fn sandbox_connect_without_exec(
 ) -> Result<i32> {
     let session = ssh_session_config(server, name, tls, workspace).await?;
     let proxy = session.prepare().await?;
-    let command = main_attach_command(&proxy, session.main_terminal);
+    let command = main_attach_command(&proxy, session.main_terminal)?;
     proxy.run(wait_for_ssh(command)).await
 }
 
@@ -649,7 +649,7 @@ pub(crate) async fn sandbox_connect_terminal_main(
     let proxy = session
         .prepare_within(Some(TERMINAL_RELAY_REGISTRATION_TIMEOUT))
         .await?;
-    let command = main_attach_command(&proxy, session.main_terminal);
+    let command = main_attach_command(&proxy, session.main_terminal)?;
     proxy.run(wait_for_ssh(command)).await
 }
 
@@ -697,7 +697,7 @@ pub async fn sandbox_forward(
         proxy.command(),
         &session.target.id,
         spec,
-    ));
+    )?);
     proxy
         .run(run_forward(
             command,
@@ -791,8 +791,8 @@ fn ssh_forward_command(
     proxy_command: &SandboxProxyCommand,
     sandbox_id: &str,
     spec: &ForwardSpec,
-) -> Command {
-    let mut command = ssh_base_command(proxy_command);
+) -> Result<Command> {
+    let mut command = ssh_base_command(proxy_command)?;
     command
         .arg("-o")
         .arg("ForkAfterAuthentication=no")
@@ -804,7 +804,7 @@ fn ssh_forward_command(
         .arg("-L")
         .arg(spec.ssh_forward_arg())
         .arg("sandbox");
-    command
+    Ok(command)
 }
 
 /// Wait for the local listener, racing the probe against the `ssh` child
@@ -973,7 +973,7 @@ pub async fn sandbox_exec(
 
     let session = ssh_session_config(server, name, tls, workspace).await?;
     let proxy = session.prepare().await?;
-    let mut ssh = ssh_base_command(proxy.command());
+    let mut ssh = ssh_base_command(proxy.command())?;
 
     if tty {
         ssh.arg("-tt")
@@ -1260,7 +1260,7 @@ async fn ssh_tar_upload(
     };
 
     let proxy = session.prepare().await?;
-    let ssh = ssh_upload_command(proxy.command());
+    let ssh = ssh_upload_command(proxy.command())?;
     let plan = UploadPlan {
         destination_directory: dest_dir.to_string(),
         expected_destination: expected_destination.map(|(path, kind)| ExpectedDestination {
@@ -1284,8 +1284,8 @@ async fn ssh_tar_upload(
 /// Upload EOF marks a complete archive and the SSH exit status reports
 /// extraction, so the session must stay in the process we spawn. User SSH
 /// config may otherwise fork it into the background.
-fn ssh_upload_command(proxy_command: &SandboxProxyCommand) -> Command {
-    let mut command = ssh_base_command(proxy_command);
+fn ssh_upload_command(proxy_command: &SandboxProxyCommand) -> Result<Command> {
+    let mut command = ssh_base_command(proxy_command)?;
     command
         .arg("-o")
         .arg("ForkAfterAuthentication=no")
@@ -1295,7 +1295,7 @@ fn ssh_upload_command(proxy_command: &SandboxProxyCommand) -> Command {
         .arg("-s")
         .arg("sandbox")
         .arg(openshell_core::upload::SUBSYSTEM);
-    command
+    Ok(command)
 }
 
 /// Split a sandbox path into (`parent_directory`, basename).
@@ -1625,7 +1625,7 @@ fn file_list_archive_prefix(local_path: &Path) -> Option<PathBuf> {
 /// so the user still sees any diagnostic output from ssh itself.
 async fn ssh_run_capture_stdout(session: &SshSessionConfig, command: &str) -> Result<String> {
     let proxy = session.prepare().await?;
-    let ssh = ssh_base_command(proxy.command());
+    let ssh = ssh_base_command(proxy.command())?;
     proxy.run(run_ssh_probe(ssh, command)).await
 }
 
@@ -1854,7 +1854,7 @@ async fn stream_sandbox_tar(
     extract_into: &Path,
 ) -> Result<()> {
     let proxy = session.prepare().await?;
-    let ssh = ssh_base_command(proxy.command());
+    let ssh = ssh_base_command(proxy.command())?;
     proxy
         .run(extract_ssh_tar(
             ssh,
@@ -2755,7 +2755,7 @@ mod tests {
             environment.run(|| {
                 set_default_ssh_log_level("DEBUG");
                 let expected = override_level.unwrap_or("DEBUG");
-                let command = ssh_base_command(&pinned_proxy("known_hosts").0);
+                let command = ssh_base_command(&pinned_proxy("known_hosts").0).unwrap();
                 assert!(
                     command
                         .get_args()
@@ -3020,7 +3020,7 @@ mod tests {
                     async move {
                         if setup {
                             let proxy = pinned_proxy("known_hosts").0;
-                            return run_ssh_probe(ssh_base_command(&proxy), "unused")
+                            return run_ssh_probe(ssh_base_command(&proxy).unwrap(), "unused")
                                 .await
                                 .map(|_| ());
                         }
@@ -3526,7 +3526,17 @@ mod tests {
             "100% #1",
         ] {
             let (proxy, known_hosts) = pinned_proxy(directory);
-            let effective = effective_ssh_config(&ssh_base_command(&proxy), &["-N", "sandbox"]);
+            let effective =
+                effective_ssh_config(&ssh_base_command(&proxy).unwrap(), &["-N", "sandbox"]);
+            let kex = effective
+                .lines()
+                .find_map(|line| line.strip_prefix("kexalgorithms "))
+                .unwrap();
+            assert!(kex.split(',').any(|name| name == "ecdh-sha2-nistp384"));
+            assert!(
+                kex.split(',')
+                    .all(|name| matches!(name, "mlkem768x25519-sha256" | "ecdh-sha2-nistp384"))
+            );
             assert_connection_sharing_disabled(&effective);
             assert_only_the_pin_is_trusted(&effective, &known_hosts, "openshell-demo.default");
         }
@@ -3536,7 +3546,7 @@ mod tests {
     #[test]
     fn forward_ssh_command_overrides_user_multiplexing_and_forking() {
         let (proxy, _) = pinned_proxy("known_hosts");
-        let forward = ssh_forward_command(&proxy, "sandbox-id", &ForwardSpec::new(18080));
+        let forward = ssh_forward_command(&proxy, "sandbox-id", &ForwardSpec::new(18080)).unwrap();
         let effective = effective_ssh_config(&forward, &[]);
         assert_connection_sharing_disabled(&effective);
         assert!(
@@ -3549,7 +3559,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn upload_ssh_command_overrides_user_multiplexing_and_forking() {
-        let upload = ssh_upload_command(&pinned_proxy("known_hosts").0);
+        let upload = ssh_upload_command(&pinned_proxy("known_hosts").0).unwrap();
         let effective = effective_ssh_config(&upload, &[]);
         assert_connection_sharing_disabled(&effective);
         for expected in [

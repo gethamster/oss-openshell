@@ -1806,6 +1806,14 @@ enum SandboxCommands {
         name: Option<String>,
     },
 
+    /// Replace the SSH host key of a stopped sandbox without replacing its workspace.
+    #[command(help_template = LEAF_HELP_TEMPLATE, next_help_heading = "FLAGS")]
+    RotateSshHostKey {
+        /// Sandbox name (defaults to last-used sandbox).
+        #[arg(add = ArgValueCompleter::new(completers::complete_sandbox_names))]
+        name: Option<String>,
+    },
+
     /// Suspend a ready sandbox and retain its memory state.
     ///
     /// Requires a compute driver and isolation backend that support
@@ -3874,6 +3882,11 @@ async fn run_async() -> Result<()> {
                         SandboxCommands::Start { name } => {
                             let name = resolve_sandbox_name(name, &ctx.name, &cli.workspace)?;
                             run::sandbox_start(endpoint, &name, &cli.workspace, &tls).await?;
+                        }
+                        SandboxCommands::RotateSshHostKey { name } => {
+                            let name = resolve_sandbox_name(name, &ctx.name, &cli.workspace)?;
+                            run::sandbox_rotate_ssh_host_key(endpoint, &name, &cli.workspace, &tls)
+                                .await?;
                         }
                         SandboxCommands::Suspend { name } => {
                             let name = resolve_sandbox_name(name, &ctx.name, &cli.workspace)?;
@@ -5953,6 +5966,15 @@ mod tests {
                 command: Some(SandboxCommands::Start { name: None }),
             })
         ));
+    }
+
+    #[test]
+    fn sandbox_ssh_host_key_rotation_accepts_optional_name() {
+        let cli = Cli::try_parse_from(["openshell", "sandbox", "rotate-ssh-host-key", "demo"])
+            .expect("SSH host key rotation should parse");
+        assert!(matches!(cli.command, Some(Commands::Sandbox {
+            command: Some(SandboxCommands::RotateSshHostKey { name: Some(ref name) }),
+        }) if name == "demo"));
     }
 
     #[test]

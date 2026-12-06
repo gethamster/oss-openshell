@@ -4694,6 +4694,50 @@ pub async fn sandbox_start(
     Ok(())
 }
 
+/// Replace a stopped sandbox's host key with an explicit version-bound request.
+pub async fn sandbox_rotate_ssh_host_key(
+    server: &str,
+    name: &str,
+    workspace: &str,
+    tls: &TlsOptions,
+) -> Result<()> {
+    let mut client = grpc_client(server, tls).await?;
+    let sandbox = client
+        .get_sandbox(GetSandboxRequest {
+            name: name.to_owned(),
+            workspace_scope: Some(openshell_core::proto::workspace_selector(
+                workspace.to_owned(),
+            )),
+        })
+        .await
+        .into_diagnostic()?
+        .into_inner()
+        .sandbox
+        .ok_or_else(|| miette!("gateway returned no sandbox"))?;
+    let result = client
+        .rotate_sandbox_ssh_host_key(openshell_core::proto::RotateSandboxSshHostKeyRequest {
+            name: name.to_owned(),
+            workspace_scope: Some(openshell_core::proto::workspace_selector(
+                workspace.to_owned(),
+            )),
+            expected_resource_version: sandbox.metadata.as_ref().map_or(0, |m| m.resource_version),
+            expected_host_key_fingerprint: sandbox.host_key_fingerprint,
+            request_id: uuid::Uuid::new_v4().to_string(),
+        })
+        .await
+        .into_diagnostic()?
+        .into_inner();
+    println!(
+        "{} Rotated SSH host key for {name}: {}",
+        "✓".green().bold(),
+        result.host_key_fingerprint
+    );
+    if !result.previous_key_retired {
+        eprintln!("Previous key cleanup will be retried before the sandbox starts.");
+    }
+    Ok(())
+}
+
 /// Suspend a ready sandbox, retaining its memory state, and wait until it is suspended.
 pub async fn sandbox_suspend(
     server: &str,
