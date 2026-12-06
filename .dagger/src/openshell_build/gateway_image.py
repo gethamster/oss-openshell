@@ -19,20 +19,19 @@ def immutable_reference(destination, tag, reference):
     return destination + '@' + reference.rsplit('@', 1)[1]
 
 
-async def version_output(image, platform, kind, binary):
-    if platform != 'linux/arm64' or kind != 'sandbox':
-        return await image.with_exec([binary, '--version']).stdout()
-    # Foreign scratch images cannot rely on the engine injecting an emulator.
-    # Execute the exact scratch filesystem as its original UID through a native,
-    # static emulator. This probe is separate from the image we retain/publish.
-    emulator = (dag.container(platform=dagger.Platform('linux/amd64')).from_(TOOLS)
-                .with_exec(['sh', '-ec', 'apt-get update && apt-get install -y --no-install-recommends qemu-user-static && rm -rf /var/lib/apt/lists/*']))
-    runner = '/.openshell-version-qemu'
-    probe = (dag.container(platform=dagger.Platform('linux/amd64'))
-             .with_rootfs(image.rootfs())
-             .with_file(runner, emulator.file('/usr/bin/qemu-aarch64-static'), permissions=0o555, owner='0:0')
-             .with_user(await image.user()))
-    return await probe.with_exec([runner, binary, '--version']).stdout()
+async def sandbox_platform(image, platform):
+    # Directory.dockerBuild reconstructs FROM scratch with the host platform.
+    # Preserve the Dockerfile filesystem/config while binding the selected CPU.
+    if str(await image.platform()) == platform:
+        return image
+    bound = (dag.container(platform=dagger.Platform(platform)).with_rootfs(image.rootfs())
+             .with_user(await image.user()).with_workdir(await image.workdir())
+             .with_entrypoint(await image.entrypoint()).with_default_args(await image.default_args()))
+    for variable in await image.env_variables():
+        bound = bound.with_env_variable(await variable.name(), await variable.value())
+    for label in await image.labels():
+        bound = bound.with_label(await label.name(), await label.value())
+    return bound
 
 
 async def build(source, platform, source_identity, artifact_inputs):
@@ -57,6 +56,8 @@ async def build(source, platform, source_identity, artifact_inputs):
         image = prepared.directory('/output/context').docker_build(
             dockerfile='deploy/docker/Dockerfile.' + kind, platform=dagger.Platform(platform),
             build_args=[dagger.BuildArg(name='TARGETARCH', value=platform.split('/')[1])])
+        if kind == 'sandbox':
+            image = await sandbox_platform(image, platform)
         image = (image.with_label('org.opencontainers.image.revision', receipt['wrapper_source'])
                  .with_label('org.opencontainers.image.version', receipt['version'])
                  .with_label(PREFIX + 'wrapper-source', receipt['wrapper_source'])
@@ -77,7 +78,7 @@ async def build(source, platform, source_identity, artifact_inputs):
             binary = directory + row['name']
             if row['interpreter']:
                 row['resolved_libraries'] = await image.with_exec([row['interpreter'], '--list', binary]).stdout()
-            reported = (await version_output(image, platform, kind, binary)).strip()
+            reported = (await image.with_exec([binary, '--version']).stdout()).strip()
             if reported != row['name'] + ' ' + receipt['version']:
                 raise ValueError('Retained binary version differs inside runtime image')
             row['reported_version'] = reported

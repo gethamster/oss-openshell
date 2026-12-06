@@ -70,8 +70,8 @@ nonroot user, entrypoint and driver paths. Before retaining the OCI archive,
 the recipe checks each ELF interpreter and dependencies, resolves the libraries
 inside that runtime, and runs each bundled binary with `--version`. The sandbox image remains a
 static, nonroot scratch image; the supervisor retains its pinned Distroless bases.
-The ARM64 scratch version check uses a static AMD64 qemu-user runner in a disposable
-copy of its exact rootfs under the same UID. The OCI archive comes from the original image.
+The scratch image retains its Dockerfile rootfs and runtime configuration while binding
+the selected CPU platform explicitly. Its required version probe executes the resulting image.
 `openshell-gateway.oci.tar`, `openshell-supervisor.oci.tar`,
 `openshell-sandbox.oci.tar` and `gateway-image-receipt.json` are the managed outputs. The receipt and image labels distinguish the packaging source commit
 from the binary source and native build; packaging a newer wrapper does not
