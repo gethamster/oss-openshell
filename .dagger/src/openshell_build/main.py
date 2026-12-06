@@ -50,6 +50,9 @@ class OpenshellBuild:
         if platform == 'linux/arm64':
             arm_runtime = dag.container(platform=dagger.Platform(platform)).from_(UBUNTU)
             base = (base.with_directory('/arm64', arm_runtime.directory('/'))
+                    # The pinned Nix image has no NSS policy. Both host and ARM
+                    # execution use local hosts before the execution DNS server.
+                    .with_new_file('/etc/nsswitch.conf', contents='hosts: files dns\n')
                     .with_env_variable('CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER', 'qemu-aarch64 -L /arm64')
                     .with_env_variable('CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUNNER', 'qemu-aarch64 -L /arm64'))
         # Nix builds the development shell and its wrappers locally when the
@@ -82,7 +85,10 @@ class OpenshellBuild:
         """The release phase under the cache guard; each FRESH file must come from this run."""
         checks = [arg for path in fresh for arg in ('--fresh', path)]
         return ['sh', 'scripts/cache-guard.sh', '--lock', CACHE_LOCK, *CACHE_BOUNDS, *checks, '--',
-                'sh', '-c', 'exec nix develop ".#$OPENSHELL_RELEASE_SHELL" --profile .nix-release-profile '
+                'sh', '-ec', 'if [ "$OPENSHELL_BUILD_PLATFORM" = linux/arm64 ]; then '
+                'for name in hosts resolv.conf nsswitch.conf; do '
+                'cp -L --remove-destination "/etc/$name" "/arm64/etc/$name"; done; fi; '
+                'exec nix develop ".#$OPENSHELL_RELEASE_SHELL" --profile .nix-release-profile '
                 '--no-write-lock-file --accept-flake-config -c uv run --no-project --python python3 python .dagger/release.py "$1"',
                 'release', phase]
 
