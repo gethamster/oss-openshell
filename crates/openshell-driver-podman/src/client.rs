@@ -987,11 +987,18 @@ impl PodmanClient {
                 Bytes::copy_from_slice(value),
             )
             .await;
-        if let Ok((status, bytes)) = &result
-            && !status.is_success()
-            && *status != hyper::StatusCode::CONFLICT
-        {
-            return Err(error_from_response(status.as_u16(), bytes));
+        if let Ok((status, bytes)) = &result {
+            // Some Podman versions report an existing secret as 500. Only the
+            // exact named conflict may proceed to the immutable identity check.
+            let duplicate_name = *status == hyper::StatusCode::INTERNAL_SERVER_ERROR
+                && serde_json::from_slice::<Value>(bytes).is_ok_and(|error| {
+                    error.get("cause").and_then(Value::as_str) == Some("secret name in use")
+                        && error.get("message").and_then(Value::as_str)
+                            == Some(format!("{name}: secret name in use").as_str())
+                });
+            if !status.is_success() && *status != hyper::StatusCode::CONFLICT && !duplicate_name {
+                return Err(error_from_response(status.as_u16(), bytes));
+            }
         }
         let existing: Value = self
             .request_json(
@@ -1305,11 +1312,18 @@ mod tests {
     #[tokio::test]
     async fn immutable_public_secret_reuses_exact_value_without_deleting_on_conflict() {
         use crate::test_utils::{StubResponse, spawn_podman_stub};
-        for status in [StatusCode::CREATED, StatusCode::CONFLICT] {
+        for (status, body) in [
+            (StatusCode::CREATED, "{}"),
+            (StatusCode::CONFLICT, "{}"),
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                r#"{"cause":"secret name in use","message":"ca-version: secret name in use","response":500}"#,
+            ),
+        ] {
             let (socket, requests, task) = spawn_podman_stub(
                 "public-secret-retry",
                 vec![
-                    StubResponse::new(status, "{}"),
+                    StubResponse::new(status, body),
                     StubResponse::new(
                         StatusCode::OK,
                         r#"{"Spec":{"Name":"ca-version"},"SecretData":"public CA"}"#,
@@ -1333,30 +1347,65 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn immutable_public_secret_rejects_changed_value_without_deleting_winner() {
+    async fn immutable_public_secret_rejects_changed_identity_without_deleting_winner() {
         use crate::test_utils::{StubResponse, spawn_podman_stub};
-        let (socket, requests, task) = spawn_podman_stub(
-            "public-secret-mismatch",
-            vec![
-                StubResponse::new(StatusCode::CONFLICT, "{}"),
-                StubResponse::new(
-                    StatusCode::OK,
-                    r#"{"Spec":{"Name":"ca-version"},"SecretData":"another CA"}"#,
-                ),
-            ],
-        );
-        let result = PodmanClient::new(socket)
-            .ensure_public_secret("ca-version", b"public CA")
-            .await;
-        assert!(result.is_err());
-        task.await.unwrap();
-        assert!(
-            requests
-                .lock()
-                .unwrap()
-                .iter()
-                .all(|request| !request.starts_with("DELETE"))
-        );
+        for (status, body) in [
+            (StatusCode::CONFLICT, "{}"),
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                r#"{"cause":"secret name in use","message":"ca-version: secret name in use","response":500}"#,
+            ),
+        ] {
+            for existing in [
+                r#"{"Spec":{"Name":"ca-version"},"SecretData":"another CA"}"#,
+                r#"{"Spec":{"Name":"another-version"},"SecretData":"public CA"}"#,
+            ] {
+                let (socket, requests, task) = spawn_podman_stub(
+                    "public-secret-mismatch",
+                    vec![
+                        StubResponse::new(status, body),
+                        StubResponse::new(StatusCode::OK, existing),
+                    ],
+                );
+                let result = PodmanClient::new(socket)
+                    .ensure_public_secret("ca-version", b"public CA")
+                    .await;
+                assert!(matches!(result, Err(PodmanApiError::Conflict(_))));
+                task.await.unwrap();
+                let requests = requests.lock().unwrap();
+                assert_eq!(requests.len(), 2);
+                assert!(
+                    requests
+                        .iter()
+                        .all(|request| !request.starts_with("DELETE"))
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn immutable_public_secret_retains_unrelated_server_errors() {
+        use crate::test_utils::{StubResponse, spawn_podman_stub};
+        for body in [
+            r#"{"cause":"storage unavailable","message":"ca-version: secret name in use","response":500}"#,
+            r#"{"cause":"secret name in use","message":"another-version: secret name in use","response":500}"#,
+            r#"{"cause":"secret name in use","message":"ca-version: backend unavailable","response":500}"#,
+            "not JSON",
+        ] {
+            let (socket, requests, task) = spawn_podman_stub(
+                "public-secret-server-error",
+                vec![StubResponse::new(StatusCode::INTERNAL_SERVER_ERROR, body)],
+            );
+            let result = PodmanClient::new(socket)
+                .ensure_public_secret("ca-version", b"public CA")
+                .await;
+            assert!(matches!(
+                result,
+                Err(PodmanApiError::Api { status: 500, .. })
+            ));
+            task.await.unwrap();
+            assert_eq!(requests.lock().unwrap().len(), 1);
+        }
     }
 
     #[tokio::test]
