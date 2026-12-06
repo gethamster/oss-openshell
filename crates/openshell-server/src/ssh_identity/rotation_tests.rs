@@ -2,21 +2,52 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::tests::{authentication, fixture, sandbox};
-use super::{CANDIDATE_TYPE, SshIdentityStore};
+use super::{CANDIDATE_TYPE, CREDENTIAL_KEY, OBJECT_TYPE, SshIdentityStore, StoredIdentity};
 use openshell_core::proto::{Sandbox, SandboxPhase, SandboxSpec, SandboxTemplate};
-use openshell_core::{GetResourceVersion, ObjectId};
+use openshell_core::{GetResourceVersion, ObjectId, ObjectWorkspace};
+use prost::Message;
 use russh::keys::{Algorithm, HashAlg, PrivateKey};
+use std::collections::HashMap;
 
 async fn stopped(identities: &SshIdentityStore) -> Sandbox {
-    let mut sb = sandbox("sandbox-a");
+    let sb = sandbox("sandbox-a");
+    // Seed the existing Ed25519 identity that this migration must retire.
+    let key = PrivateKey::random(&mut rand_ssh::rng(), Algorithm::Ed25519).unwrap();
+    let private = key
+        .to_openssh(russh::keys::ssh_key::LineEnding::default())
+        .unwrap();
+    let handles = identities
+        .credentials
+        .store_secrets_with_object_id(
+            SshIdentityStore::owner(&sb),
+            "legacy-key",
+            &HashMap::from([(CREDENTIAL_KEY.into(), private.to_string())]),
+            &HashMap::new(),
+        )
+        .await
+        .unwrap();
+    let legacy = StoredIdentity {
+        fingerprint: key.public_key().fingerprint(HashAlg::Sha256).to_string(),
+        credential_handle: handles[CREDENTIAL_KEY].encode_to_vec(),
+    };
     identities
-        .prepare(&mut sb, &mut authentication())
+        .store
+        .create_scoped(
+            OBJECT_TYPE,
+            &SshIdentityStore::identity_id(&sb),
+            sb.object_id(),
+            sb.object_workspace(),
+            sb.object_id(),
+            &serde_json::to_vec(&legacy).unwrap(),
+            None,
+        )
         .await
         .unwrap();
     identities
         .store
         .update_message_cas::<Sandbox, _>(sb.object_id(), 0, |sb| {
             sb.set_phase(SandboxPhase::Stopped.into());
+            sb.host_key_fingerprint.clone_from(&legacy.fingerprint);
             sb.spec = Some(SandboxSpec {
                 template: Some(SandboxTemplate {
                     image: "retained-image".into(),
