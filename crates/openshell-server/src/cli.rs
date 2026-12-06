@@ -754,6 +754,13 @@ fn prepare_server_config_with_drivers(
         config = config.with_ssh_session_ttl_secs(ttl);
     }
 
+    if let Some(algorithm) = file
+        .as_ref()
+        .and_then(|f| f.openshell.gateway.ssh_host_key_algorithm)
+    {
+        config = config.with_ssh_host_key_algorithm(algorithm);
+    }
+
     if let Some(gateway_file) = file.as_ref().map(|f| &f.openshell.gateway) {
         apply_connection_cap(
             "max_ssh_connections_per_sandbox",
@@ -4939,6 +4946,23 @@ ssh_session_ttl_secs = 1234
 ",
         );
         assert_eq!(file.openshell.gateway.ssh_session_ttl_secs, Some(1234));
+        assert_eq!(file.openshell.gateway.ssh_host_key_algorithm, None);
+    }
+
+    #[test]
+    fn file_ssh_host_key_algorithm_is_parsed() {
+        use openshell_core::config::SshHostKeyAlgorithm;
+        let file = config_file_from_toml(
+            r#"
+[openshell.gateway]
+ssh_host_key_algorithm = "p384"
+"#,
+        );
+        assert_eq!(
+            file.openshell.gateway.ssh_host_key_algorithm,
+            Some(SshHostKeyAlgorithm::P384)
+        );
+        assert_eq!(SshHostKeyAlgorithm::default(), SshHostKeyAlgorithm::Ed25519);
     }
 
     #[test]

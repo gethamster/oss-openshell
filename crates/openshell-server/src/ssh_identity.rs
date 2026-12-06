@@ -7,6 +7,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex as StdMutex, Weak};
 
+use openshell_core::config::SshHostKeyAlgorithm;
 use openshell_core::jwt::{SandboxLaunchAuthentication, SecretSshHostKey};
 use openshell_core::proto::Sandbox;
 use openshell_core::proto::datamodel::v1::CredentialHandle;
@@ -34,6 +35,8 @@ mod rotation_tests;
 pub struct SshIdentityStore {
     store: Arc<Store>,
     credentials: CredentialRuntime,
+    /// Key type of identities this store creates; existing ones keep theirs.
+    host_key_algorithm: SshHostKeyAlgorithm,
     /// One local mutex per sandbox id, so steps for different sandboxes run at
     /// once. Weak values let entries disappear after the last step using a
     /// sandbox's mutex completes.
@@ -234,6 +237,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn p384_host_identities_are_an_explicit_opt_in() {
+        let identities = fixture()
+            .await
+            .with_host_key_algorithm(SshHostKeyAlgorithm::P384);
+        let mut sb = sandbox("sandbox-a");
+        let mut auth = authentication();
+        identities.prepare(&mut sb, &mut auth).await.unwrap();
+        let private = auth.supervisor.ssh_host_private_key.unwrap();
+        let key = PrivateKey::from_openssh(private.expose_secret()).unwrap();
+        assert_eq!(
+            key.algorithm(),
+            Algorithm::Ecdsa {
+                curve: russh::keys::ssh_key::EcdsaCurve::NistP384
+            }
+        );
+        assert_eq!(
+            sb.host_key_fingerprint,
+            key.public_key().fingerprint(HashAlg::Sha256).to_string()
+        );
+
+        // An existing identity keeps its key type when the default changes.
+        let restored =
+            SshIdentityStore::new(identities.store.clone(), identities.credentials.clone());
+        let mut next = authentication();
+        restored.prepare(&mut sb, &mut next).await.unwrap();
+        assert_eq!(
+            next.supervisor
+                .ssh_host_private_key
+                .unwrap()
+                .expose_secret(),
+            private.expose_secret()
+        );
+    }
+
+    #[tokio::test]
     async fn identity_survives_reload_and_is_never_public() {
         let identities = fixture().await;
         let mut sb = sandbox("sandbox-a");
@@ -253,12 +291,8 @@ mod tests {
                 .expose_secret()
         );
         let key = PrivateKey::from_openssh(private.expose_secret()).unwrap();
-        assert_eq!(
-            key.algorithm(),
-            Algorithm::Ecdsa {
-                curve: russh::keys::ssh_key::EcdsaCurve::NistP384
-            }
-        );
+        // Published upstream supervisors load only Ed25519 host keys.
+        assert_eq!(key.algorithm(), Algorithm::Ed25519);
         assert_eq!(
             sb.host_key_fingerprint,
             key.public_key().fingerprint(HashAlg::Sha256).to_string()
@@ -541,12 +575,37 @@ impl SshIdentityStore {
         Self {
             store,
             credentials,
+            host_key_algorithm: SshHostKeyAlgorithm::default(),
             mutations: Arc::default(),
             #[cfg(test)]
             lock_failure: Arc::default(),
             #[cfg(test)]
             rotation_commit_reply_failure: Arc::default(),
         }
+    }
+
+    /// Create new identities with `algorithm` instead of the Ed25519 default.
+    #[must_use]
+    pub(crate) fn with_host_key_algorithm(mut self, algorithm: SshHostKeyAlgorithm) -> Self {
+        self.host_key_algorithm = algorithm;
+        self
+    }
+
+    /// A new private host key of the configured type, with its OpenSSH form.
+    fn generate_host_key(&self) -> Result<(PrivateKey, String), Status> {
+        let algorithm = match self.host_key_algorithm {
+            SshHostKeyAlgorithm::Ed25519 => Algorithm::Ed25519,
+            SshHostKeyAlgorithm::P384 => Algorithm::Ecdsa {
+                curve: russh::keys::ssh_key::EcdsaCurve::NistP384,
+            },
+        };
+        let key = PrivateKey::random(&mut rand_ssh::rng(), algorithm)
+            .map_err(|_| Status::internal("generate sandbox SSH host key failed"))?;
+        let encoded = key
+            .to_openssh(russh::keys::ssh_key::LineEnding::default())
+            .map_err(|_| Status::internal("encode sandbox SSH host key failed"))?
+            .to_string();
+        Ok((key, encoded))
     }
 
     /// Acquire the durable per-sandbox identity lock.
@@ -706,16 +765,7 @@ impl SshIdentityStore {
                 "sandbox SSH host key is missing; refusing to replace its identity",
             ));
         }
-        let key = PrivateKey::random(
-            &mut rand_ssh::rng(),
-            Algorithm::Ecdsa {
-                curve: russh::keys::ssh_key::EcdsaCurve::NistP384,
-            },
-        )
-        .map_err(|_| Status::internal("generate sandbox SSH host key failed"))?;
-        let private_key = key
-            .to_openssh(russh::keys::ssh_key::LineEnding::default())
-            .map_err(|_| Status::internal("encode sandbox SSH host key failed"))?;
+        let (key, private_key) = self.generate_host_key()?;
         let owner = Self::owner(sandbox);
         // A distinct candidate path is essential for K8s/Vault: losing a CAS
         // must never overwrite or delete the winning candidate's credential.
@@ -725,7 +775,7 @@ impl SshIdentityStore {
             .store_secrets_with_object_id(
                 owner,
                 &candidate_id,
-                &HashMap::from([(CREDENTIAL_KEY.to_string(), private_key.to_string())]),
+                &HashMap::from([(CREDENTIAL_KEY.to_string(), private_key)]),
                 &HashMap::new(),
             )
             .await?;

@@ -664,7 +664,7 @@ impl ServerState {
             spiffe_broker::sandbox_identity_provider(&config).map_err(Error::config)?;
         let replica_id = compute::lease::replica_id();
         let compute = compute.with_sandbox_updates(config.enable_sandbox_updates);
-        compute.configure_ssh_identities(credentials.clone());
+        compute.configure_ssh_identities(credentials.clone(), config.ssh_host_key_algorithm);
         let service_route_index = Arc::new(service_routing::ServiceRouteIndex::new(
             config.service_routing_discriminator().map(str::to_string),
         ));

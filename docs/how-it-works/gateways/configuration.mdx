@@ -331,6 +331,12 @@ credential_drivers        = ["kubernetes-secrets"]
 
 ssh_session_ttl_secs  = 3600
 
+# Key type of new sandbox SSH host identities: "ed25519" (default) or "p384".
+# Choose p384 only when every supervisor image the gateway launches accepts it;
+# published upstream supervisor images accept only Ed25519. Existing identities
+# keep their key type.
+ssh_host_key_algorithm = "ed25519"
+
 # Per-sandbox caps on concurrent relays. SSH sessions and service forwards
 # have separate budgets. Each defaults to 20 and must be at least 1.
 max_ssh_connections_per_sandbox     = 20

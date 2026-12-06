@@ -8,7 +8,7 @@ use crate::persistence::{AtomicWrite, ObjectType, PersistenceError};
 use openshell_core::proto::{RotateSandboxSshHostKeyResponse, Sandbox, SandboxPhase};
 use openshell_core::{GetResourceVersion, ObjectId, ObjectWorkspace};
 use prost::Message;
-use russh::keys::{Algorithm, HashAlg, PrivateKey};
+use russh::keys::HashAlg;
 use std::collections::HashMap;
 use tonic::Status;
 
@@ -171,23 +171,14 @@ impl SshIdentityStore {
     }
 
     async fn stage_rotation(&self, sandbox: &Sandbox) -> Result<(String, StoredIdentity), Status> {
-        let key = PrivateKey::random(
-            &mut rand_ssh::rng(),
-            Algorithm::Ecdsa {
-                curve: russh::keys::ssh_key::EcdsaCurve::NistP384,
-            },
-        )
-        .map_err(|_| Status::internal("generate sandbox SSH host key failed"))?;
-        let private = key
-            .to_openssh(russh::keys::ssh_key::LineEnding::default())
-            .map_err(|_| Status::internal("encode sandbox SSH host key failed"))?;
+        let (key, private) = self.generate_host_key()?;
         let candidate_id = uuid::Uuid::new_v4().to_string();
         let handles = self
             .credentials
             .store_secrets_with_object_id(
                 Self::owner(sandbox),
                 &candidate_id,
-                &HashMap::from([(CREDENTIAL_KEY.into(), private.to_string())]),
+                &HashMap::from([(CREDENTIAL_KEY.into(), private)]),
                 &HashMap::new(),
             )
             .await?;

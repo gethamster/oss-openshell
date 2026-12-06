@@ -1560,13 +1560,12 @@ impl ComputeRuntime {
     pub(crate) fn configure_ssh_identities(
         &self,
         credentials: crate::credentials::CredentialRuntime,
+        host_key_algorithm: openshell_core::config::SshHostKeyAlgorithm,
     ) {
-        let _ = self
-            .ssh_identities
-            .set(crate::ssh_identity::SshIdentityStore::new(
-                self.store.clone(),
-                credentials,
-            ));
+        let _ = self.ssh_identities.set(
+            crate::ssh_identity::SshIdentityStore::new(self.store.clone(), credentials)
+                .with_host_key_algorithm(host_key_algorithm),
+        );
     }
 
     /// Collector headers that launch bundles carry to supervisors for OCSF
@@ -11272,7 +11271,7 @@ mod tests {
             runtime.store.clone(),
         )
         .unwrap();
-        runtime.configure_ssh_identities(credentials.clone());
+        runtime.configure_ssh_identities(credentials.clone(), Default::default());
         credentials
     }
 
