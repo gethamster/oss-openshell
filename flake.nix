@@ -80,6 +80,12 @@
           packages = [ rustToolchain ] ++ commonDevShellPackages;
           env = pkgs.lib.foldl' (env: toolchain: env // toolchain.env) { } (builtins.attrValues toolchains);
         };
+        releaseShell = selected: extraPackages: pkgs.mkShellNoCC {
+          env = pkgs.lib.foldl' (env: toolchain: env // toolchain.env) { } selected;
+          packages = (with pkgs; [
+            rustToolchain cargo-auditable cargo-nextest cmakeMinimal git pkg-config python3 syft uv
+          ]) ++ extraPackages;
+        };
         treefmtEval = treefmt-nix.lib.evalModule pkgs {
           projectRootFile = "flake.nix";
           programs.nixfmt.enable = true;
@@ -211,39 +217,19 @@
           default = pkgs.mkShellNoCC commonDevShell;
 
           # Managed releases retain the same compiler/sysroots and security checks.
-          release = pkgs.mkShellNoCC {
-            # Evaluating a toolchain's environment realizes its sysroot. Release
-            # binaries only need the host's CLI and gateway targets; the full
-            # development shell retains all cross-compilation environments.
-            env =
-              let
-                selected =
-                  if pkgs.stdenv.hostPlatform.isDarwin then
-                    [ toolchains.aarch64-darwin ]
-                  else if pkgs.stdenv.hostPlatform.isAarch64 then
-                    [
-                      toolchains.aarch64-musl
-                      toolchains.aarch64-gnu
-                    ]
-                  else
-                    [
-                      toolchains.x86_64-musl
-                      toolchains.x86_64-gnu
-                    ];
-              in
-              pkgs.lib.foldl' (env: toolchain: env // toolchain.env) { } selected;
-            packages = with pkgs; [
-              rustToolchain
-              cargo-auditable
-              cargo-nextest
-              cmakeMinimal
-              git
-              pkg-config
-              python3
-              syft
-              uv
-            ];
-          };
+          release = releaseShell (
+            if pkgs.stdenv.hostPlatform.isDarwin then [ toolchains.aarch64-darwin ]
+            else if pkgs.stdenv.hostPlatform.isAarch64 then [ toolchains.aarch64-musl toolchains.aarch64-gnu ]
+            else [ toolchains.x86_64-musl toolchains.x86_64-gnu ]
+          ) [ ];
+
+          # Host build scripts and proc macros remain native AMD64; target tests
+          # and version checks use qemu-user against the recipe's ARM runtime.
+          release-arm64 = releaseShell [
+            toolchains.x86_64-gnu
+            toolchains.aarch64-musl
+            toolchains.aarch64-gnu
+          ] [ pkgs.qemu ];
 
           # Crypto backend tests need native OpenSSL and Cargo's symbol-prefixed
           # AWS-LC build. The release toolchains expose an unprefixed system

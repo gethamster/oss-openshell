@@ -39,6 +39,29 @@ class VersionTests(unittest.TestCase):
 
 
 class RuntimeArtifactTests(unittest.TestCase):
+    def test_arm_target_and_runner_are_explicit_on_an_amd64_worker(self):
+        with patch.object(recipe.platform, 'machine', return_value='x86_64'), \
+             patch.object(recipe.platform, 'system', return_value='Linux'), \
+             patch.dict(os.environ, OPENSHELL_BUILD_PLATFORM='linux/arm64'):
+            self.assertEqual(recipe.target_pair(), ('aarch64-unknown-linux-musl', 'aarch64-unknown-linux-gnu'))
+            with patch.dict(os.environ, clear=True), self.assertRaises(ValueError):
+                recipe.binary_command(Path('gateway'), 'aarch64-unknown-linux-gnu')
+            with patch.dict(os.environ, CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER='qemu-aarch64 -L /arm64'):
+                self.assertEqual(recipe.binary_command(Path('gateway'), 'aarch64-unknown-linux-gnu')[:3],
+                                 ['qemu-aarch64', '-L', '/arm64'])
+
+    def test_arm_archive_refuses_an_amd64_elf(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            binary = Path(temporary) / 'gateway'
+            header = bytearray(b'\x7fELF\x02\x01' + b'\0' * 14)
+            header[18:20] = (62).to_bytes(2, 'little')
+            binary.write_bytes(header)
+            with self.assertRaises(ValueError):
+                recipe.verify_elf(binary, 'aarch64-unknown-linux-gnu')
+            header[18:20] = (183).to_bytes(2, 'little')
+            binary.write_bytes(header)
+            recipe.verify_elf(binary, 'aarch64-unknown-linux-gnu')
+
     def test_linux_releases_include_both_sides_of_session_verification(self):
         for arch in ('x86_64', 'aarch64'):
             musl, gnu = arch + '-unknown-linux-musl', arch + '-unknown-linux-gnu'
@@ -55,7 +78,8 @@ class DiagnosticTests(unittest.TestCase):
     def test_failed_check_keeps_the_compiler_output(self):
         result = subprocess.CompletedProcess(['cargo', 'test'], 101, stdout='specific compiler failure\n')
         output = io.StringIO()
-        with patch.object(recipe.subprocess, 'run', return_value=result), patch('sys.stdout', output):
+        with patch.object(recipe.subprocess, 'run', return_value=result), patch('sys.stdout', output), \
+             patch.object(recipe.platform, 'machine', return_value='x86_64'):
             with self.assertRaises(subprocess.CalledProcessError):
                 recipe.test('x86_64-unknown-linux-gnu')
         self.assertIn('specific compiler failure', output.getvalue())
