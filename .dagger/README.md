@@ -49,9 +49,12 @@ have completed platform and runtime qualification.
 
 ## Retained gateway image
 
-`.dagger/gateway-image.json` packages the retained Linux AMD64 GNU gateway
-and Docker/Podman drivers, plus the matching sandbox and supervisor. It takes one controller-frozen `binaries` artifact
-input from a successful `oss-openshell-linux-amd64` build of this repository.
+`.dagger/gateway-image.json` packages the retained Linux GNU gateway
+and Docker/Podman drivers, plus the matching sandbox and supervisor, for AMD64 or
+ARM64. It takes one controller-frozen `binaries` artifact input from a successful
+`oss-openshell-linux-amd64` or `oss-openshell-linux-arm64` build of this
+repository. The receipt's platform selects which, and it must match the
+platform the recipe runs on.
 The controller authenticates the receipt hash, build identity and selected
 artifact bindings, then verifies every staged file against those bindings.
 The recipe accepts no separate manual download or release-pin argument.
