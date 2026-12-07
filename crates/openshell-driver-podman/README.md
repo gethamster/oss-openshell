@@ -203,7 +203,9 @@ The original workload remains stopped under a deterministic
 retained for operator recovery, and it is excluded from sandbox lists and
 watch events. Retries recognize the same backup rather than creating another.
 These are required recovery resources, not disposable containers; retire them
-only through an explicit data-preserving follow-up. The active replacement
+only through an explicit data-preserving follow-up. Deleting the sandbox
+leaves them, with the workspace, channel and control volumes they mount, and
+logs their names. The active replacement
 uses the image's original root filesystem, so operator changes outside mounted
 volumes remain available in the stopped backup rather than being copied into
 the new workload.

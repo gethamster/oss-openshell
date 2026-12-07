@@ -768,6 +768,22 @@ impl PodmanClient {
         &self,
         label_filters: &[&str],
     ) -> Result<Vec<ContainerListEntry>, PodmanApiError> {
+        self.list_labelled_containers(label_filters, false).await
+    }
+
+    /// List the retained rollback containers matching label filters.
+    pub async fn list_rollback_containers(
+        &self,
+        label_filters: &[&str],
+    ) -> Result<Vec<ContainerListEntry>, PodmanApiError> {
+        self.list_labelled_containers(label_filters, true).await
+    }
+
+    async fn list_labelled_containers(
+        &self,
+        label_filters: &[&str],
+        rollbacks: bool,
+    ) -> Result<Vec<ContainerListEntry>, PodmanApiError> {
         let filters = serde_json::json!({"label": label_filters});
         let encoded = url_encode(&filters.to_string());
         let entries: Vec<ContainerListEntry> = self
@@ -780,10 +796,11 @@ impl PodmanClient {
         Ok(entries
             .into_iter()
             .filter(|entry| {
-                !entry
+                entry
                     .names
                     .iter()
                     .any(|name| crate::runtime_refresh::is_rollback(name))
+                    == rollbacks
             })
             .collect())
     }
@@ -1307,6 +1324,36 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["active", "ordinary"]
         );
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn rollback_listing_returns_only_rollbacks_and_inventory_only_the_rest() {
+        let backup = crate::runtime_refresh::rollback_name("id", "generation");
+        let entries = serde_json::json!([
+            {"Id":"backup","Names":[format!("/{backup}")],"State":"exited","Labels":{}},
+            {"Id":"active","Names":["openshell-default--active"],"State":"running","Labels":{}}
+        ])
+        .to_string();
+        let (socket, _, task) = spawn_podman_stub(
+            "rollback-listing",
+            vec![
+                StubResponse::new(StatusCode::OK, entries.clone()),
+                StubResponse::new(StatusCode::OK, entries),
+            ],
+        );
+        let client = PodmanClient::new(socket);
+        let ids = |entries: Vec<ContainerListEntry>| {
+            entries
+                .into_iter()
+                .map(|entry| entry.id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            ids(client.list_rollback_containers(&[]).await.unwrap()),
+            ["backup"]
+        );
+        assert_eq!(ids(client.list_containers(&[]).await.unwrap()), ["active"]);
         task.await.unwrap();
     }
 

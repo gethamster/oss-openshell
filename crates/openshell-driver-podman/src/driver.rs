@@ -2389,6 +2389,7 @@ impl PodmanComputeDriver {
             if let Err(e) = self.client.remove_owned_volume(&vol, sandbox_id).await {
                 warn!(sandbox_id = %sandbox_id, volume = %vol, error = %e, "Failed to remove workspace volume");
             }
+            self.log_retained_rollbacks(sandbox_id).await;
             cleanup_sandbox_token_secret(&self.client, &container::token_secret_name(sandbox_id))
                 .await;
             cleanup_sandbox_resolver_secret(
@@ -2453,6 +2454,7 @@ impl PodmanComputeDriver {
                 "Failed to remove workspace volume"
             );
         }
+        self.log_retained_rollbacks(sandbox_id).await;
         cleanup_sandbox_token_secret(&self.client, &container::token_secret_name(sandbox_id)).await;
         cleanup_sandbox_resolver_secret(&self.client, &container::resolver_secret_name(sandbox_id))
             .await;
@@ -2468,6 +2470,32 @@ impl PodmanComputeDriver {
         self.lifecycle_event_fences.remove(sandbox_id);
 
         span_status.finish(Ok(container_existed))
+    }
+
+    async fn log_retained_rollbacks(&self, sandbox_id: &str) {
+        let id_filter = format!("{LABEL_SANDBOX_ID}={sandbox_id}");
+        match self
+            .client
+            .list_rollback_containers(&[LABEL_MANAGED_FILTER, &id_filter])
+            .await
+        {
+            Ok(entries) if !entries.is_empty() => {
+                let names: Vec<&str> = entries
+                    .iter()
+                    .flat_map(|entry| entry.names.iter())
+                    .map(|name| name.trim_start_matches('/'))
+                    .collect();
+                warn!(
+                    %sandbox_id,
+                    rollback_containers = ?names,
+                    "Sandbox deleted; its retained rollback container and the volumes it mounts stay for operator recovery"
+                );
+            }
+            Ok(_) => {}
+            Err(error) => {
+                debug!(%sandbox_id, %error, "Could not list retained rollback containers");
+            }
+        }
     }
 
     /// Check whether a sandbox container exists.
@@ -5479,6 +5507,7 @@ mod tests {
                 StubResponse::new(StatusCode::OK, "[]"),      // list_containers (not found)
                 StubResponse::new(StatusCode::NOT_FOUND, ""), // no control volume
                 StubResponse::new(StatusCode::NOT_FOUND, ""), // no workspace volume
+                StubResponse::new(StatusCode::OK, "[]"),      // no rollback containers
                 StubResponse::new(StatusCode::NO_CONTENT, ""), // remove token secret
                 StubResponse::new(StatusCode::NO_CONTENT, ""), // remove resolver secret
                 StubResponse::new(StatusCode::NO_CONTENT, ""), // remove proxy-auth secret
@@ -5503,6 +5532,68 @@ mod tests {
         assert!(
             requests.contains(&resolver_secret_delete_request(sandbox_id)),
             "resolver secret must be removed on delete: {requests:?}"
+        );
+        let _ = fs::remove_file(socket_path);
+    }
+
+    #[tokio::test]
+    async fn delete_sandbox_names_retained_rollback_container() {
+        let sandbox_id = "sandbox-request-id";
+        let container_id = "abc123def456";
+        let volume_name = container::volume_name(sandbox_id);
+        let channel_volume = crate::isolation::channel_volume_name(sandbox_id);
+        let control_volume = crate::isolation::control_volume_name(sandbox_id);
+        let rollback = crate::runtime_refresh::rollback_name(sandbox_id, "generation");
+        let labels = serde_json::json!({ LABEL_SANDBOX_ID: sandbox_id });
+        let workload = serde_json::json!([
+            { "Id": container_id, "Names": ["demo"], "State": "running", "Labels": labels }
+        ]);
+        let rollbacks = serde_json::json!([
+            { "Id": container_id, "Names": ["demo"], "State": "exited", "Labels": labels },
+            { "Id": "rollback-container-id", "Names": [format!("/{rollback}")], "State": "exited", "Labels": labels }
+        ]);
+        let (socket_path, request_log, handle) = spawn_podman_stub(
+            "delete-names-rollback",
+            vec![
+                StubResponse::new(StatusCode::NO_CONTENT, ""),
+                owned_volume_response(&channel_volume, sandbox_id, None),
+                StubResponse::new(StatusCode::CONFLICT, ""),
+                StubResponse::new(StatusCode::OK, workload.to_string()),
+                StubResponse::new(StatusCode::NO_CONTENT, ""),
+                owned_volume_response(&control_volume, sandbox_id, None),
+                StubResponse::new(StatusCode::CONFLICT, ""),
+                owned_volume_response(&channel_volume, sandbox_id, None),
+                StubResponse::new(StatusCode::CONFLICT, ""),
+                owned_volume_response(&volume_name, sandbox_id, None),
+                StubResponse::new(StatusCode::CONFLICT, ""),
+                StubResponse::new(StatusCode::OK, rollbacks.to_string()),
+            ],
+        );
+        let driver = test_driver(socket_path.clone());
+
+        let deleted = driver
+            .delete_sandbox(sandbox_id)
+            .await
+            .expect("delete should succeed");
+
+        assert!(deleted);
+        tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("delete should list the sandbox's rollback containers")
+            .expect("stub task should finish");
+        let requests = request_log
+            .lock()
+            .expect("request log lock should not be poisoned")
+            .clone();
+        let last = requests.last().expect("requests were made");
+        assert!(
+            last.starts_with("GET /v5.0.0/libpod/containers/json?all=true&filters="),
+            "{requests:?}"
+        );
+        assert!(
+            !requests.iter().any(|request| request.starts_with("DELETE")
+                && request.contains("rollback-container-id")),
+            "{requests:?}"
         );
         let _ = fs::remove_file(socket_path);
     }
