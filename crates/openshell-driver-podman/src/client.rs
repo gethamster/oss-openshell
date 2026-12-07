@@ -1014,9 +1014,10 @@ impl PodmanClient {
                 .map(str::as_bytes)
                 != Some(value)
         {
-            return Err(PodmanApiError::Conflict(
-                "public secret does not match its content-addressed name".into(),
-            ));
+            return Err(PodmanApiError::Api {
+                status: 409,
+                message: format!("public secret {name} does not match its content-addressed name"),
+            });
         }
         Ok(())
     }
@@ -1370,7 +1371,12 @@ mod tests {
                 let result = PodmanClient::new(socket)
                     .ensure_public_secret("ca-version", b"public CA")
                     .await;
-                assert!(matches!(result, Err(PodmanApiError::Conflict(_))));
+                let error = result.unwrap_err();
+                assert!(matches!(error, PodmanApiError::Api { status: 409, .. }));
+                assert!(matches!(
+                    openshell_core::ComputeDriverError::from(error),
+                    openshell_core::ComputeDriverError::Message(message) if message.contains("ca-version")
+                ));
                 task.await.unwrap();
                 let requests = requests.lock().unwrap();
                 assert_eq!(requests.len(), 2);
