@@ -227,9 +227,10 @@ fn fitting_socket_dir(preferred: PathBuf, name: &str, temp: impl FnOnce() -> Pat
     }
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     preferred.hash(&mut hasher);
-    temp()
-        .join(format!("openshell-{:08x}", hasher.finish() & 0xffff_ffff))
-        .join(name)
+    temp().join(format!(
+        "openshell-{:08x}-{name}",
+        hasher.finish() & 0xffff_ffff
+    ))
 }
 
 /// The current user's own temp directory. On macOS that is the per-user folder
@@ -280,7 +281,13 @@ mod socket_dir_tests {
             );
             let dir = fitting_socket_dir(preferred.clone(), "docker", || PathBuf::from(MAC_TEMP));
             assert!(dir.starts_with(MAC_TEMP), "{user}: {}", dir.display());
-            assert!(dir.ends_with("docker"));
+            assert_eq!(dir.parent(), Some(Path::new(MAC_TEMP)), "{user}");
+            assert!(
+                dir.file_name()
+                    .is_some_and(|name| name.to_string_lossy().ends_with("-docker")),
+                "{user}: {}",
+                dir.display()
+            );
             let socket = dir.join("abc123").join("driver.sock");
             assert!(
                 socket.as_os_str().len() <= 103,
@@ -304,6 +311,28 @@ mod socket_dir_tests {
             || PathBuf::from(MAC_TEMP),
         );
         assert_ne!(one, two);
+    }
+
+    #[test]
+    fn a_link_planted_in_the_shared_temp_folder_is_refused() {
+        let temp = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let preferred = PathBuf::from(format!("/home/a/{}", "x".repeat(100)));
+        let dir = fitting_socket_dir(preferred, "docker", || temp.path().to_path_buf());
+        let planted = dir
+            .strip_prefix(temp.path())
+            .ok()
+            .and_then(|relative| relative.components().next())
+            .map(|first| temp.path().join(first))
+            .unwrap();
+        std::os::unix::fs::symlink(elsewhere.path(), &planted).unwrap();
+        let error = crate::launcher::prepare_socket(&dir)
+            .err()
+            .expect("a socket folder reached through a planted link must be refused");
+        assert!(
+            error.to_string().contains("is not a plain directory"),
+            "{error}"
+        );
     }
 
     #[cfg(target_os = "macos")]
